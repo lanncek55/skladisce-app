@@ -1,0 +1,35 @@
+# Skladišče - cPanel Apache / LiteSpeed varnostne nastavitve
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Odkomentiraj na produkciji za obvezno HTTPS preusmeritev (AutoSSL v cPanelu):
+    # RewriteCond %{HTTPS} !=on
+    # RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+    # Posreduj Authorization header PHP-ju na CGI / FastCGI / LiteSpeed strežnikih
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+    # Blokiraj neposreden dostop do notranjih map (inc/, storage/)
+    RewriteRule ^(?:inc|storage)(?:/|$) - [F,L,NC]
+</IfModule>
+
+# Blokiraj neposreden dostop do občutljivih datotek (konfiguracija, baze, logi)
+<FilesMatch "(?i)^(?:config(?:\.sample)?\.php|\.(?:ht|git|env).*|.*\.(?:sqlite|sqlite3|db|sql|log|bak|md))$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "same-origin"
+    Header always set Permissions-Policy "camera=(self), microphone=()"
+    Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';"
+</IfModule>

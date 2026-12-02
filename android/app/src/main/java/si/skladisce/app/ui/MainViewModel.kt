@@ -20,6 +20,7 @@ import kotlinx.coroutines.withContext
 import si.skladisce.app.SkladisceApplication
 import si.skladisce.app.ble.BleSyncEvent
 import si.skladisce.app.ble.BleSyncStatus
+import si.skladisce.app.cloud.CloudSyncStatus
 import si.skladisce.app.data.SyncHeaderInfo
 import si.skladisce.app.data.db.MovementLogEntity
 import si.skladisce.app.data.db.ReplenishmentEntity
@@ -109,6 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as SkladisceApplication
     val repo = app.repository
     val ble = app.bleSyncManager
+    val cloud = app.cloudSyncManager
     val feedback = app.feedback
 
     // Glavni podatkovni tokovi iz Room baze
@@ -135,6 +137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val syncHeader: StateFlow<SyncHeaderInfo> = repo.syncHeader
     val bleStatus: StateFlow<BleSyncStatus> = ble.status
+    val cloudStatus: StateFlow<CloudSyncStatus> = cloud.status
 
     // Navigacija in sporočila
     private val _currentTab = MutableStateFlow(AppTab.INVENTORY)
@@ -269,6 +272,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showBleModal = MutableStateFlow(false)
     val showBleModal: StateFlow<Boolean> = _showBleModal.asStateFlow()
+
+    private val _showCloudModal = MutableStateFlow(false)
+    val showCloudModal: StateFlow<Boolean> = _showCloudModal.asStateFlow()
 
     private val _quickScannerTarget = MutableStateFlow(QuickScannerTarget.NONE)
     val quickScannerTarget: StateFlow<QuickScannerTarget> = _quickScannerTarget.asStateFlow()
@@ -1071,6 +1077,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startBleManualSend() { ble.startManualSending() }
     fun startBleManualReceive() { ble.startManualReceiving() }
     fun cancelBleManual() { ble.cancelManual() }
+
+    // --- CLOUD CPANEL SINHRONIZACIJA MODAL ---
+    fun openCloudModal() { _showCloudModal.value = true }
+    fun closeCloudModal() { _showCloudModal.value = false }
+
+    fun testCloudConnection(url: String) {
+        viewModelScope.launch {
+            val res = cloud.testConnection(url)
+            showMessage(res.message)
+        }
+    }
+
+    fun loginCloud(url: String, username: String, password: String) {
+        viewModelScope.launch {
+            val res = cloud.login(url, username, password)
+            if (res.ok) {
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+            } else {
+                feedback.vibrateShort()
+            }
+            showMessage(res.message)
+        }
+    }
+
+    fun syncCloudNow() {
+        viewModelScope.launch {
+            val res = cloud.syncNow("manual")
+            if (res.ok) {
+                feedback.playSuccessBeep()
+            }
+            showMessage(res.message)
+        }
+    }
+
+    fun logoutCloud() {
+        viewModelScope.launch {
+            cloud.logout()
+            showMessage("Odjava s strežnika uspešna.")
+        }
+    }
+
+    fun setCloudAutoSync(enabled: Boolean) {
+        cloud.setAutoSyncEnabled(enabled)
+    }
 
     // --- NASTAVITVE & IZVOZI (PDF / CSV / JSON) ---
     fun clearLogs() {

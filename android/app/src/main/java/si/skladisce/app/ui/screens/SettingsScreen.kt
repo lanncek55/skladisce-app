@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -43,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import si.skladisce.app.cloud.CloudSyncState
 import si.skladisce.app.ui.MainViewModel
 import si.skladisce.app.ui.theme.SkladisceCard
 import si.skladisce.app.ui.theme.SkladisceColors
@@ -53,6 +57,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val warehouses by viewModel.warehouses.collectAsState()
     val syncHeader by viewModel.syncHeader.collectAsState()
     val bleStatus by viewModel.bleStatus.collectAsState()
+    val cloudStatus by viewModel.cloudStatus.collectAsState()
     val scattered by viewModel.scatteredItems.collectAsState()
 
     var newWhName by remember { mutableStateOf("") }
@@ -71,6 +76,86 @@ fun SettingsScreen(viewModel: MainViewModel) {
     ) {
         item {
             Text("Nastavitve, Izvozi & Lokacije", color = SkladisceColors.TextMain, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+        }
+
+        // 0. Strežniška sinhronizacija (cPanel)
+        item {
+            val isLoggedIn = cloudStatus.serverUrl.isNotBlank() &&
+                cloudStatus.username.isNotBlank() &&
+                cloudStatus.state != CloudSyncState.NOT_CONFIGURED &&
+                cloudStatus.state != CloudSyncState.AUTH_REQUIRED
+            val statusColor = when (cloudStatus.state) {
+                CloudSyncState.SYNCED -> SkladisceColors.Success
+                CloudSyncState.SYNCING -> SkladisceColors.Primary
+                CloudSyncState.OFFLINE, CloudSyncState.OFFLINE_PENDING, CloudSyncState.AUTH_REQUIRED -> SkladisceColors.Warning
+                CloudSyncState.ERROR -> SkladisceColors.Danger
+                CloudSyncState.NOT_CONFIGURED -> SkladisceColors.TextMuted
+            }
+            val statusBg = when (cloudStatus.state) {
+                CloudSyncState.SYNCED -> SkladisceColors.SuccessBg
+                CloudSyncState.SYNCING -> Color(0x2238BDF8)
+                CloudSyncState.OFFLINE, CloudSyncState.OFFLINE_PENDING, CloudSyncState.AUTH_REQUIRED -> SkladisceColors.WarningBg
+                CloudSyncState.ERROR -> SkladisceColors.DangerBg
+                CloudSyncState.NOT_CONFIGURED -> SkladisceColors.BgCardElevated
+            }
+            val cloudIcon = when (cloudStatus.state) {
+                CloudSyncState.SYNCING -> Icons.Default.CloudSync
+                CloudSyncState.OFFLINE, CloudSyncState.OFFLINE_PENDING, CloudSyncState.ERROR, CloudSyncState.AUTH_REQUIRED -> Icons.Default.CloudOff
+                else -> Icons.Default.CloudDone
+            }
+
+            SkladisceCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(cloudIcon, contentDescription = null, tint = statusColor)
+                        Text("Strežniška sinhronizacija (cPanel)", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusPill(
+                            text = if (cloudStatus.isOnline) "Online" else "Offline",
+                            textColor = if (cloudStatus.isOnline) SkladisceColors.Success else SkladisceColors.Warning,
+                            bgColor = if (cloudStatus.isOnline) SkladisceColors.SuccessBg else SkladisceColors.WarningBg
+                        )
+                        if (isLoggedIn) {
+                            StatusPill(
+                                text = cloudStatus.displayName.ifBlank { cloudStatus.username },
+                                textColor = statusColor,
+                                bgColor = statusBg
+                            )
+                        }
+                        if (cloudStatus.pendingChanges > 0) {
+                            StatusPill(
+                                text = "Čaka: ${cloudStatus.pendingChanges}",
+                                textColor = SkladisceColors.Warning,
+                                bgColor = SkladisceColors.WarningBg
+                            )
+                        }
+                    }
+                    Text(cloudStatus.statusMessage, color = SkladisceColors.TextMuted, fontSize = 12.sp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (isLoggedIn) {
+                            Button(
+                                onClick = { viewModel.syncCloudNow() },
+                                enabled = cloudStatus.state != CloudSyncState.SYNCING,
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Sinhroniziraj zdaj", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = { viewModel.openCloudModal() },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Upravljaj", fontSize = 12.sp) }
+                        } else {
+                            Button(
+                                onClick = { viewModel.openCloudModal() },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Nastavi / Prijava v cPanel", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+            }
         }
 
         // 1. BLE Mesh Sinhronizacija

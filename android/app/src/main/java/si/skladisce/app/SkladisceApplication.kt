@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import si.skladisce.app.ble.BleMeshSyncManager
+import si.skladisce.app.cloud.CloudSyncManager
 import si.skladisce.app.data.SyncPrefs
 import si.skladisce.app.data.WarehouseRepository
 import si.skladisce.app.data.db.AppDatabase
@@ -22,6 +23,8 @@ class SkladisceApplication : Application() {
         private set
     lateinit var bleSyncManager: BleMeshSyncManager
         private set
+    lateinit var cloudSyncManager: CloudSyncManager
+        private set
     lateinit var feedback: FeedbackManager
         private set
 
@@ -31,14 +34,17 @@ class SkladisceApplication : Application() {
         prefs = SyncPrefs(this)
         repository = WarehouseRepository(database.warehouseDao(), prefs)
         bleSyncManager = BleMeshSyncManager(this, repository, prefs)
+        cloudSyncManager = CloudSyncManager(this, repository, prefs)
         feedback = FeedbackManager(this)
 
         repository.onDatabaseMutated = {
             bleSyncManager.refreshPayloadAndAdvertise()
+            cloudSyncManager.onLocalDatabaseMutated()
         }
 
         appScope.launch {
             repository.initializeAppDatabase()
+            cloudSyncManager.start()
             if (bleSyncManager.hasBlePermissions()) {
                 bleSyncManager.startAutoSync()
             }

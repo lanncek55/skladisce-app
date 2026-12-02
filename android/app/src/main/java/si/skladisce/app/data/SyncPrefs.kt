@@ -1,6 +1,7 @@
 package si.skladisce.app.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlin.random.Random
 
 data class SyncHeaderInfo(
@@ -10,8 +11,13 @@ data class SyncHeaderInfo(
     val hashHex: String
 )
 
-class SyncPrefs(context: Context) {
-    private val prefs = context.getSharedPreferences("skladisce_native_prefs", Context.MODE_PRIVATE)
+class SyncPrefs internal constructor(
+    private val prefs: SharedPreferences,
+    private val tokenStore: SecureTokenStore = SecureTokenStore(prefs)
+) {
+    constructor(context: Context) : this(
+        context.getSharedPreferences("skladisce_native_prefs", Context.MODE_PRIVATE)
+    )
 
     fun getDeviceId(): String {
         val existing = prefs.getString(KEY_DEVICE_ID, null)
@@ -68,6 +74,82 @@ class SyncPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_INITIAL_SEED, false)
         set(value) { prefs.edit().putBoolean(KEY_INITIAL_SEED, value).apply() }
 
+    // --- cPanel Cloud Sync nastavitve & stanje ---
+    var serverUrl: String
+        get() = prefs.getString(KEY_SERVER_URL, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_SERVER_URL, value.trim().trimEnd('/')).apply() }
+
+    var cloudUsername: String
+        get() = prefs.getString(KEY_CLOUD_USER, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_CLOUD_USER, value.trim()).apply() }
+
+    var cloudDisplayName: String
+        get() = prefs.getString(KEY_CLOUD_DISPLAY, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_CLOUD_DISPLAY, value.trim()).apply() }
+
+    var cloudUserRole: String
+        get() = prefs.getString(KEY_CLOUD_ROLE, "staff") ?: "staff"
+        set(value) { prefs.edit().putString(KEY_CLOUD_ROLE, value.trim()).apply() }
+
+    var cloudToken: String
+        get() = tokenStore.getToken()
+        set(value) {
+            if (value.isBlank()) tokenStore.clearToken() else tokenStore.saveToken(value)
+        }
+
+    val isCloudLoggedIn: Boolean
+        get() = serverUrl.isNotBlank() && cloudToken.isNotBlank()
+
+    var pendingCloudSync: Boolean
+        get() = prefs.getBoolean(KEY_PENDING_CLOUD_SYNC, false)
+        set(value) { prefs.edit().putBoolean(KEY_PENDING_CLOUD_SYNC, value).apply() }
+
+    var pendingCloudCount: Int
+        get() = prefs.getInt(KEY_PENDING_CLOUD_COUNT, 0)
+        set(value) { prefs.edit().putInt(KEY_PENDING_CLOUD_COUNT, value.coerceAtLeast(0)).apply() }
+
+    fun markCloudPendingMutation() {
+        val nextCnt = pendingCloudCount + 1
+        prefs.edit()
+            .putBoolean(KEY_PENDING_CLOUD_SYNC, true)
+            .putInt(KEY_PENDING_CLOUD_COUNT, nextCnt)
+            .apply()
+    }
+
+    fun clearCloudPending() {
+        prefs.edit()
+            .putBoolean(KEY_PENDING_CLOUD_SYNC, false)
+            .putInt(KEY_PENDING_CLOUD_COUNT, 0)
+            .apply()
+    }
+
+    var lastCloudSyncAt: String
+        get() = prefs.getString(KEY_LAST_CLOUD_SYNC_AT, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_LAST_CLOUD_SYNC_AT, value.trim()).apply() }
+
+    var lastServerHash: String
+        get() = prefs.getString(KEY_LAST_SERVER_HASH, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_LAST_SERVER_HASH, value.trim()).apply() }
+
+    var cloudAutoSyncEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CLOUD_AUTO_SYNC, true)
+        set(value) { prefs.edit().putBoolean(KEY_CLOUD_AUTO_SYNC, value).apply() }
+
+    fun clearCloudSession(keepUrl: Boolean = true) {
+        tokenStore.clearToken()
+        prefs.edit().apply {
+            if (!keepUrl) remove(KEY_SERVER_URL)
+            remove(KEY_CLOUD_USER)
+            remove(KEY_CLOUD_DISPLAY)
+            remove(KEY_CLOUD_ROLE)
+            putBoolean(KEY_PENDING_CLOUD_SYNC, false)
+            putInt(KEY_PENDING_CLOUD_COUNT, 0)
+            remove(KEY_LAST_CLOUD_SYNC_AT)
+            remove(KEY_LAST_SERVER_HASH)
+            apply()
+        }
+    }
+
     companion object {
         private const val KEY_DEVICE_ID = "skladisce_device_id"
         private const val KEY_DB_VERSION = "skladisce_db_version"
@@ -75,6 +157,15 @@ class SyncPrefs(context: Context) {
         private const val KEY_LAST_SHELF = "skladisce_last_shelf"
         private const val KEY_SCANNER_WH = "skladisce_active_scanner_wh"
         private const val KEY_INITIAL_SEED = "skladisce_initial_seed_done"
+        private const val KEY_SERVER_URL = "skladisce_cloud_server_url"
+        private const val KEY_CLOUD_USER = "skladisce_cloud_user"
+        private const val KEY_CLOUD_DISPLAY = "skladisce_cloud_display"
+        private const val KEY_CLOUD_ROLE = "skladisce_cloud_role"
+        private const val KEY_PENDING_CLOUD_SYNC = "skladisce_cloud_pending"
+        private const val KEY_PENDING_CLOUD_COUNT = "skladisce_cloud_pending_count"
+        private const val KEY_LAST_CLOUD_SYNC_AT = "skladisce_cloud_last_sync_at"
+        private const val KEY_LAST_SERVER_HASH = "skladisce_cloud_last_srv_hash"
+        private const val KEY_CLOUD_AUTO_SYNC = "skladisce_cloud_auto_sync"
 
         /**
          * Deterministični 32-bit FNV-1a hash (enak kot v db.js za BLE Mesh združljivost)

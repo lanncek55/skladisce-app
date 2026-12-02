@@ -77,6 +77,12 @@ interface WarehouseDao {
     @Query("SELECT * FROM receiving_sessions WHERE active = 1 LIMIT 1")
     suspend fun getActiveReceivingSession(): ReceivingSessionEntity?
 
+    @Query("SELECT * FROM receiving_sessions ORDER BY startedAt DESC LIMIT 80")
+    suspend fun getAllReceivingSessions(): List<ReceivingSessionEntity>
+
+    @Query("SELECT * FROM receiving_sessions WHERE id = :id LIMIT 1")
+    suspend fun getReceivingSessionById(id: String): ReceivingSessionEntity?
+
     // Mutations
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertArticle(article: ArticleEntity)

@@ -19,6 +19,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory2
@@ -53,8 +57,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import si.skladisce.app.ble.BleMeshState
+import si.skladisce.app.cloud.CloudSyncState
 import si.skladisce.app.ui.modals.AddEditItemDialog
 import si.skladisce.app.ui.modals.BleMeshDialog
+import si.skladisce.app.ui.modals.CloudSyncDialog
 import si.skladisce.app.ui.modals.ConsolidationDialog
 import si.skladisce.app.ui.modals.MixedBoxesDialog
 import si.skladisce.app.ui.modals.MoveStockDialog
@@ -76,6 +82,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
     val currentTab by viewModel.currentTab.collectAsState()
     val syncHeader by viewModel.syncHeader.collectAsState()
     val bleStatus by viewModel.bleStatus.collectAsState()
+    val cloudStatus by viewModel.cloudStatus.collectAsState()
     val snackbarMsg by viewModel.snackbarMessage.collectAsState()
     val warehouses by viewModel.warehouses.collectAsState()
     val scatteredItems by viewModel.scatteredItems.collectAsState()
@@ -91,6 +98,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
     val dispatchModal by viewModel.dispatchModal.collectAsState()
     val showMixedBoxes by viewModel.mixedBoxesModalOpen.collectAsState()
     val showBleModal by viewModel.showBleModal.collectAsState()
+    val showCloudModal by viewModel.showCloudModal.collectAsState()
     val quickScannerTarget by viewModel.quickScannerTarget.collectAsState()
     val quickScannerContinuous by viewModel.quickScannerContinuous.collectAsState()
     val pendingImportJson by viewModel.pendingBackupImportJson.collectAsState()
@@ -163,16 +171,30 @@ fun SkladisceApp(viewModel: MainViewModel) {
                             Text("Mesh ${syncHeader.hashHex}", color = SkladisceColors.TextMain, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
 
+                        val badge = when (cloudStatus.state) {
+                            CloudSyncState.SYNCED -> if (cloudStatus.pendingChanges > 0) {
+                                CloudBadgeStyle("Čaka ↑", SkladisceColors.Warning, SkladisceColors.WarningBg, Icons.Default.CloudSync)
+                            } else {
+                                CloudBadgeStyle("Oblak ✓", SkladisceColors.Success, SkladisceColors.SuccessBg, Icons.Default.CloudDone)
+                            }
+                            CloudSyncState.SYNCING -> CloudBadgeStyle("Sinhro...", SkladisceColors.Primary, Color(0x2238BDF8), Icons.Default.CloudSync)
+                            CloudSyncState.OFFLINE_PENDING -> CloudBadgeStyle("Čaka ↑", SkladisceColors.Warning, SkladisceColors.WarningBg, Icons.Default.CloudOff)
+                            CloudSyncState.OFFLINE -> CloudBadgeStyle("Offline", SkladisceColors.Warning, SkladisceColors.WarningBg, Icons.Default.CloudOff)
+                            CloudSyncState.AUTH_REQUIRED -> CloudBadgeStyle("Prijava", SkladisceColors.Warning, SkladisceColors.WarningBg, Icons.Default.Cloud)
+                            CloudSyncState.ERROR -> CloudBadgeStyle("Napaka", SkladisceColors.Danger, SkladisceColors.DangerBg, Icons.Default.CloudOff)
+                            CloudSyncState.NOT_CONFIGURED -> CloudBadgeStyle("Strežnik", SkladisceColors.TextMuted, SkladisceColors.BgCardElevated, Icons.Default.Cloud)
+                        }
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(SkladisceColors.SuccessBg)
+                                .background(badge.bg)
+                                .clickable { viewModel.openCloudModal() }
                                 .padding(horizontal = 8.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(SkladisceColors.Success))
-                            Text("Native", color = SkladisceColors.Success, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                            Icon(badge.icon, contentDescription = null, tint = badge.color, modifier = Modifier.size(13.dp))
+                            Text(badge.text, color = badge.color, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
                 }
@@ -312,6 +334,18 @@ fun SkladisceApp(viewModel: MainViewModel) {
         )
     }
 
+    if (showCloudModal) {
+        CloudSyncDialog(
+            status = cloudStatus,
+            onDismiss = { viewModel.closeCloudModal() },
+            onTestConnection = { viewModel.testCloudConnection(it) },
+            onLogin = { url, user, pass -> viewModel.loginCloud(url, user, pass) },
+            onSyncNow = { viewModel.syncCloudNow() },
+            onLogout = { viewModel.logoutCloud() },
+            onToggleAutoSync = { viewModel.setCloudAutoSync(it) }
+        )
+    }
+
     if (quickScannerTarget != QuickScannerTarget.NONE) {
         QuickCameraScannerDialog(
             target = quickScannerTarget,
@@ -339,3 +373,10 @@ fun SkladisceApp(viewModel: MainViewModel) {
         )
     }
 }
+
+private data class CloudBadgeStyle(
+    val text: String,
+    val color: Color,
+    val bg: Color,
+    val icon: ImageVector
+)

@@ -1131,17 +1131,29 @@ class WarehouseRepository(
         return gson.toJson(root)
     }
 
+    suspend fun getCloudSyncPayloadJson(): String {
+        val header = prefs.getSyncHeaderInfo()
+        val root = buildSyncJsonObject(header, includeAllLogs = false, includeLegacyItems = false)
+        val lastSync = prefs.lastCloudSyncAt
+        if (lastSync.isNotBlank()) {
+            root.addProperty("clientLastSyncAt", lastSync)
+        }
+        return gson.toJson(root)
+    }
+
     private suspend fun buildSyncJsonObject(
         header: SyncHeaderInfo,
         includeAllLogs: Boolean,
         includeLegacyItems: Boolean
     ): JsonObject {
+        val warehouses = dao.getAllWarehouses()
         val articles = dao.getAllArticles()
         val stocks = dao.getAllStocks()
         val mixed = dao.getAllMixedBoxes()
         val reps = dao.getAllReplenishments()
+        val recSessions = dao.getAllReceivingSessions()
         val allLogs = dao.getAllLogs()
-        val logsToInclude = if (includeAllLogs) allLogs else allLogs.take(300)
+        val logsToInclude = if (includeAllLogs) allLogs else allLogs.take(400)
 
         val root = JsonObject()
         root.addProperty("version", 2)
@@ -1150,8 +1162,10 @@ class WarehouseRepository(
         root.addProperty("stateHash", header.stateHash)
         root.addProperty("exportedAt", WarehouseBusinessLogic.isoNow())
         root.addProperty("createdAt", WarehouseBusinessLogic.isoNow())
+        root.add("warehouses", gson.toJsonTree(warehouses))
         root.add("articles", gson.toJsonTree(articles))
         root.add("stockLocations", gson.toJsonTree(stocks))
+        root.add("receivingSessions", gson.toJsonTree(recSessions))
 
         val mixedJsonArr = JsonArray()
         for (m in mixed) {
@@ -1199,7 +1213,7 @@ class WarehouseRepository(
         return root
     }
 
-    suspend fun mergeSyncPayloadJson(jsonStr: String): SyncMergeResult {
+    suspend fun mergeSyncPayloadJson(jsonStr: String, fromCloudSync: Boolean = false): SyncMergeResult {
         val rootEl = JsonParser.parseString(jsonStr)
         if (!rootEl.isJsonObject) throw IllegalArgumentException("Neveljavna JSON datoteka za sinhronizacijo.")
         val root = rootEl.asJsonObject
@@ -1210,8 +1224,26 @@ class WarehouseRepository(
         var mixedCount = 0
         var repCount = 0
 
+        val incWarehouses = mutableListOf<WarehouseEntity>()
         val incArticles = mutableListOf<ArticleEntity>()
         val incStocks = mutableListOf<StockLocationEntity>()
+
+        root.getAsJsonArray("warehouses")?.forEach { el ->
+            val o = el.asJsonObject
+            val wid = o.str("id").trim()
+            val wname = o.str("name").trim()
+            if (wid.isNotEmpty() && wname.isNotEmpty()) {
+                incWarehouses.add(
+                    WarehouseEntity(
+                        id = wid,
+                        name = wname,
+                        isStore = o.bool("isStore", false),
+                        isDefault = o.bool("isDefault", false),
+                        colorHex = o.str("colorHex").ifBlank { "#38bdf8" }
+                    )
+                )
+            }
+        }
 
         root.getAsJsonArray("articles")?.forEach { el ->
             val o = el.asJsonObject
@@ -1328,6 +1360,14 @@ class WarehouseRepository(
         }
 
         dao.runInTransaction {
+            // 0. Warehouses
+            val existingWhIds = dao.getAllWarehouses().mapTo(HashSet()) { it.id }
+            for (wh in incWarehouses) {
+                if (!existingWhIds.contains(wh.id)) {
+                    dao.upsertWarehouse(wh)
+                }
+            }
+
             // 1. Articles LWW
             for (art in incArticles) {
                 val existing = dao.getArticle(art.sku)
@@ -1340,14 +1380,30 @@ class WarehouseRepository(
                 }
             }
 
-            // 2. Stock locations LWW
+            // Preveri obstoječe inventure ('adjust') pred obdelavo lokacij in dnevnikov
+            val existingLogs = dao.getAllLogs()
+            val latestAdjustByStock = mutableMapOf<String, Long>()
+            for (el in existingLogs) {
+                if (el.changeType == "adjust" && el.shelf.isNotBlank()) {
+                    val sid = WarehouseBusinessLogic.buildStockId(el.sku, el.boxNum, el.shelf)
+                    val ms = parseIsoMillis(el.timestamp)
+                    val prev = latestAdjustByStock[sid] ?: 0L
+                    if (ms > prev) latestAdjustByStock[sid] = ms
+                }
+            }
+
+            // 2. Stock locations LWW + sledenje lokacij, posodobljenih iz oddaljenega posnetka
+            val overwrittenByRemote = mutableMapOf<String, Long>()
             for (st in incStocks) {
                 val existing = dao.getStockById(st.id)
+                val incMs = parseIsoMillis(st.lastUpdated)
                 if (existing == null) {
                     dao.upsertStock(st)
+                    overwrittenByRemote[st.id] = incMs
                     updatedRecords++
-                } else if (parseIsoMillis(st.lastUpdated) >= parseIsoMillis(existing.lastUpdated)) {
+                } else if (incMs >= parseIsoMillis(existing.lastUpdated)) {
                     dao.upsertStock(st)
+                    overwrittenByRemote[st.id] = incMs
                     updatedRecords++
                 }
             }
@@ -1415,28 +1471,72 @@ class WarehouseRepository(
                 }
             }
 
-            // 5. Logs deduplication + CRDT delta replay
-            val existingLogs = dao.getAllLogs()
-            val existingKeys = existingLogs.mapTo(HashSet()) { "${it.timestamp}_${it.sku}_${it.changeType}" }
+            // 4b. Receiving sessions merge (končana seja zmaga nad aktivno)
+            root.getAsJsonArray("receivingSessions")?.forEach { el ->
+                val o = el.asJsonObject
+                val rsId = o.str("id").trim()
+                if (rsId.isNotEmpty()) {
+                    val incActive = o.bool("active", false)
+                    val incBoxes = max(0, o.int("totalBoxes", 0))
+                    val initJson = o.str("initialStockJson").ifBlank {
+                        o.get("initialStock")?.let { gson.toJson(it) } ?: "{}"
+                    }
+                    val entJson = o.str("entriesJson").ifBlank {
+                        o.get("entries")?.let { gson.toJson(it) } ?: "[]"
+                    }
+                    val ex = dao.getReceivingSessionById(rsId)
+                    val shouldUpsert = ex == null ||
+                        (!incActive && ex.active) ||
+                        (incActive == ex.active && incBoxes >= ex.totalBoxes)
+                    if (shouldUpsert) {
+                        dao.upsertReceivingSession(
+                            ReceivingSessionEntity(
+                                id = rsId,
+                                name = o.str("name").ifBlank { "Prevzem" },
+                                warehouse = o.str("warehouse").ifBlank { "all" },
+                                active = incActive,
+                                startedAt = o.str("startedAt").ifBlank { WarehouseBusinessLogic.isoNow() },
+                                finishedAt = o.strOrNull("finishedAt"),
+                                initialStockJson = initJson,
+                                entriesJson = entJson,
+                                totalBoxes = incBoxes,
+                                uniqueSkusCount = max(0, o.int("uniqueSkusCount", 0)),
+                                totalCompletedSets = max(0, o.int("totalCompletedSets", 0)),
+                                incompleteItemsCount = max(0, o.int("incompleteItemsCount", 0))
+                            )
+                        )
+                    }
+                }
+            }
+
+            // 5. Logs deduplication + varni CRDT delta replay brez dvojnega štetja
+            val existingFullKeys = existingLogs.mapTo(HashSet()) {
+                "${it.timestamp}|${it.sku}|${max(1, it.boxNum)}|${it.shelf}|${it.changeType}|${it.changeAmount}|${it.deviceId}"
+            }
+            val existingLegacyKeys = existingLogs.mapTo(HashSet()) { "${it.timestamp}_${it.sku}_${it.changeType}" }
             root.getAsJsonArray("logs")?.forEach { el ->
                 val o = el.asJsonObject
                 val ts = o.str("timestamp")
                 if (ts.isNotEmpty()) {
                     val sku = o.str("sku").trim()
                     val changeType = o.str("changeType").ifBlank { o.str("action").ifBlank { "adjust" } }
-                    val key = "${ts}_${sku}_$changeType"
-                    if (!existingKeys.contains(key)) {
-                        existingKeys.add(key)
-                        val delta = if (o.has("delta") && !o.get("delta").isJsonNull) {
-                            o.int("delta", 0)
-                        } else {
-                            o.int("changeAmount", 0)
-                        }
-                        val bNum = max(1, o.int("boxNum", 1))
-                        val shelf = o.str("shelf").ifBlank {
-                            val loc = o.str("location")
-                            if (loc.contains("➔")) "" else loc
-                        }
+                    val delta = if (o.has("delta") && !o.get("delta").isJsonNull) {
+                        o.int("delta", 0)
+                    } else {
+                        o.int("changeAmount", 0)
+                    }
+                    val bNum = max(1, o.int("boxNum", 1))
+                    val shelf = o.str("shelf").ifBlank {
+                        val loc = o.str("location")
+                        if (loc.contains("➔")) "" else loc
+                    }
+                    val devId = o.str("deviceId")
+                    val fullKey = "${ts}|${sku}|${bNum}|${shelf}|${changeType}|${delta}|${devId}"
+                    val legacyKey = "${ts}_${sku}_${changeType}"
+                    val alreadyExists = existingFullKeys.contains(fullKey) ||
+                        (existingLegacyKeys.contains(legacyKey) && shelf.isEmpty())
+                    if (!alreadyExists) {
+                        existingFullKeys.add(fullKey)
                         dao.insertLog(
                             MovementLogEntity(
                                 sku = sku,
@@ -1447,24 +1547,32 @@ class WarehouseRepository(
                                 changeAmount = delta,
                                 resultingQty = o.int("resultingQty", 0),
                                 note = o.str("note"),
-                                deviceId = o.str("deviceId"),
+                                deviceId = devId,
                                 timestamp = ts
                             )
                         )
                         addedLogs++
 
                         if (delta != 0 && sku.isNotEmpty() && shelf.isNotEmpty() &&
-                            changeType in listOf("in", "out", "adjust")
+                            changeType in listOf("in", "out")
                         ) {
                             val stockId = WarehouseBusinessLogic.buildStockId(sku, bNum, shelf)
-                            val curr = dao.getStockById(stockId)
-                            if (curr != null) {
-                                dao.upsertStock(
-                                    curr.copy(
-                                        count = max(0, curr.count + delta),
-                                        lastUpdated = WarehouseBusinessLogic.isoNow()
+                            val logMs = parseIsoMillis(ts)
+                            val overwrittenAt = overwrittenByRemote[stockId]
+                            val lastAdjustAt = latestAdjustByStock[stockId] ?: 0L
+                            val alreadyInRemoteSnapshot = overwrittenAt != null && logMs <= overwrittenAt + 2000L
+                            val supersededByAudit = lastAdjustAt > 0L && logMs < lastAdjustAt
+
+                            if (!alreadyInRemoteSnapshot && !supersededByAudit) {
+                                val curr = dao.getStockById(stockId)
+                                if (curr != null) {
+                                    dao.upsertStock(
+                                        curr.copy(
+                                            count = max(0, curr.count + delta),
+                                            lastUpdated = WarehouseBusinessLogic.isoNow()
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
@@ -1472,7 +1580,7 @@ class WarehouseRepository(
             }
         }
 
-        // Ne prožimo ponovnega BLE push-a kot pri lokalni mutaciji, posodobimo pa hash na vrhu
+        // Ne prožimo ponovnega BLE/Cloud push-a ob prejemu sinhronizacije (fromCloudSync = $fromCloudSync)
         _syncHeader.value = prefs.bumpMutationVersion()
         return SyncMergeResult(
             addedArticles = addedArticles,
