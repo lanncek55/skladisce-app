@@ -22,6 +22,7 @@ import si.skladisce.app.ble.BleSyncEvent
 import si.skladisce.app.ble.BleSyncStatus
 import si.skladisce.app.cloud.CloudSyncStatus
 import si.skladisce.app.data.SyncHeaderInfo
+import si.skladisce.app.data.db.ArticleBarcodeEntity
 import si.skladisce.app.data.db.MovementLogEntity
 import si.skladisce.app.data.db.ReplenishmentEntity
 import si.skladisce.app.data.db.WarehouseEntity
@@ -59,8 +60,15 @@ enum class QuickScannerTarget {
     INVENTORY_SEARCH,
     REPLENISHMENT,
     AUDIT,
-    MIXED_BOX_PACK
+    MIXED_BOX_PACK,
+    PAIR_BARCODE
 }
+
+data class PairBarcodeRequest(
+    val prefillBarcode: String = "",
+    val prefillSku: String = "",
+    val prefillBoxNum: Int = 1
+)
 
 data class ActiveScanCardState(
     val sku: String,
@@ -79,7 +87,8 @@ data class ActiveScanCardState(
     val suggestedReason: String?,
     val multiplier: Int = 1,
     val mode: String = "ocr_0",
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val pairedBarcodeMatch: Boolean = false
 )
 
 data class AddEditModalRequest(
@@ -135,6 +144,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val archivedReceivingSessions: StateFlow<List<ReceivingSessionModel>> = repo.archivedReceivingSessions
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val allBarcodes: StateFlow<List<ArticleBarcodeEntity>> = repo.barcodes
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val syncHeader: StateFlow<SyncHeaderInfo> = repo.syncHeader
     val bleStatus: StateFlow<BleSyncStatus> = ble.status
     val cloudStatus: StateFlow<CloudSyncStatus> = cloud.status
@@ -164,9 +176,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val filteredInventory: StateFlow<List<InventoryItem>> = combine(
-        allItems, _searchQuery, _warehouseFilter, _stockFilter, _categoryFilter
-    ) { items, q, wh, stockF, cat ->
+        combine(allItems, allBarcodes, ::Pair),
+        _searchQuery,
+        _warehouseFilter,
+        _stockFilter,
+        _categoryFilter
+    ) { (items, barcodeList), q, wh, stockF, cat ->
         val query = q.trim().lowercase()
+        val barcodesBySku = barcodeList.groupBy { it.sku }
         items.filter { item ->
             val matchWh = when (wh) {
                 "all" -> true
@@ -183,14 +200,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     item.category.lowercase().contains(query) ||
                     item.primaryShelf.lowercase().contains(query) ||
                     item.notes.lowercase().contains(query) ||
-                    item.breakdown.any { b -> b.location.lowercase().contains(query) }
+                    item.breakdown.any { b -> b.location.lowercase().contains(query) } ||
+                    barcodesBySku[item.sku].orEmpty().any { bc -> bc.barcode.lowercase().contains(query) }
             }
             matchWh && matchStock && matchCat && matchQuery
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    // Skener (Zavihek Škatle)
-    private val _isAutoScanEnabled = MutableStateFlow(true)
+    // Skener (Zavihek Škatle) – privzeto Tap-to-Select Box namesto samodejnega skeniranja
+    private val _isAutoScanEnabled = MutableStateFlow(false)
     val isAutoScanEnabled: StateFlow<Boolean> = _isAutoScanEnabled.asStateFlow()
 
     private val _isStaticScanBusy = MutableStateFlow(false)
@@ -275,6 +293,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showCloudModal = MutableStateFlow(false)
     val showCloudModal: StateFlow<Boolean> = _showCloudModal.asStateFlow()
+
+    private val _pairBarcodeModal = MutableStateFlow<PairBarcodeRequest?>(null)
+    val pairBarcodeModal: StateFlow<PairBarcodeRequest?> = _pairBarcodeModal.asStateFlow()
+
+    private val _pairBarcodeScannedCode = MutableStateFlow("")
+    val pairBarcodeScannedCode: StateFlow<String> = _pairBarcodeScannedCode.asStateFlow()
 
     private val _quickScannerTarget = MutableStateFlow(QuickScannerTarget.NONE)
     val quickScannerTarget: StateFlow<QuickScannerTarget> = _quickScannerTarget.asStateFlow()
@@ -503,6 +527,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastDetectedElapsedMs = 0L
     }
 
+    fun resolveCodeToSkuAndBox(rawCode: String): Pair<String, Int?> {
+        val clean = rawCode.trim()
+        if (clean.isEmpty()) return "" to null
+        val mapped = allBarcodes.value.firstOrNull { it.barcode.equals(clean, ignoreCase = true) }
+        return if (mapped != null) mapped.sku to mapped.boxNum else clean to null
+    }
+
     fun onScannerEvent(event: ScanEvent) {
         if (_currentTab.value != AppTab.SCANNER) return
         if (_currentScanResult.value != null) return // Ko je kartica potrditve odprta, počakamo na delavca
@@ -530,12 +561,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _lastScanLatencyMs.value = event.elapsedMs
                 feedback.playSuccessBeep()
                 feedback.vibrateSuccess()
+
+                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(event.value)
+                val primary = when {
+                    mappedBox != null -> resolvedSku
+                    event.value.length == 7 && WarehouseOcrParser.isPrimaryValid(event.value) -> event.value
+                    else -> ""
+                }
                 openScanResultCard(
                     WarehouseScanResult(
-                        primarySku = if (event.value.length == 7 && WarehouseOcrParser.isPrimaryValid(event.value)) event.value else "",
+                        primarySku = primary,
                         barcode = event.value,
                         name = "",
-                        boxCurrent = 1,
+                        boxCurrent = mappedBox ?: 1,
                         boxTotal = 1,
                         mode = "barcode"
                     ),
@@ -559,11 +597,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun manualLookupSku(skuRaw: String) {
         val clean = skuRaw.trim()
         if (clean.isEmpty()) return
+        val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
         openScanResultCard(
             WarehouseScanResult(
-                primarySku = clean,
+                primarySku = resolvedSku,
+                barcode = if (mappedBox != null) clean else "",
                 name = "",
-                boxCurrent = 1,
+                boxCurrent = mappedBox ?: 1,
                 boxTotal = 1,
                 mode = "manual"
             ),
@@ -572,12 +612,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun openScanResultCard(res: WarehouseScanResult, latencyMs: Long) {
-        val lookupKey = res.bestSku
+        val (barcodeSku, barcodeBox) = if (res.barcode.isNotBlank()) resolveCodeToSkuAndBox(res.barcode) else ("" to null)
+        val isPairedBarcode = barcodeBox != null && barcodeSku.isNotBlank()
+        val lookupKey = if (isPairedBarcode) barcodeSku else res.bestSku
+
         val itemsList = allItems.value
         val existing = itemsList.firstOrNull { it.sku == lookupKey }
             ?: if (res.secondarySku.isNotEmpty()) itemsList.firstOrNull { it.sku == res.secondarySku } else null
 
-        val boxNum = max(1, res.boxCurrent)
+        val boxNum = max(1, barcodeBox ?: res.boxCurrent)
         val boxTotal = max(1, max(res.boxTotal, existing?.boxTotal ?: 1))
         val existingBoxLoc = existing?.boxes?.get(boxNum)?.location ?: existing?.primaryShelf
 
@@ -611,7 +654,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _currentScanResult.value = ActiveScanCardState(
             sku = lookupKey,
-            primarySku = res.primarySku,
+            primarySku = res.primarySku.ifBlank { if (isPairedBarcode) barcodeSku else "" },
             secondarySku = res.secondarySku,
             barcode = res.barcode,
             ocrName = res.name,
@@ -626,7 +669,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             suggestedReason = suggestedReason,
             multiplier = 1,
             mode = res.mode,
-            latencyMs = latencyMs
+            latencyMs = latencyMs,
+            pairedBarcodeMatch = isPairedBarcode
         )
     }
 
@@ -841,8 +885,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setRepListWarehouseFilter(wh: String) { _repListWarehouseFilter.value = wh }
 
     fun lookupReplenishmentSku(skuOverride: String? = null) {
-        val clean = (skuOverride ?: _repLookupInput.value).trim()
-        if (clean.isEmpty()) return
+        val raw = (skuOverride ?: _repLookupInput.value).trim()
+        if (raw.isEmpty()) return
+        val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(raw)
+        val clean = if (mappedBox != null) resolvedSku else raw
         _repLookupInput.value = clean
         val match = allItems.value.firstOrNull { it.sku == clean || it.name.contains(clean, ignoreCase = true) }
         _repHitItem.value = match
@@ -1043,7 +1089,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         when (_quickScannerTarget.value) {
             QuickScannerTarget.INVENTORY_SEARCH -> {
-                _searchQuery.value = clean
+                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
+                _searchQuery.value = if (mappedBox != null) resolvedSku else clean
                 closeQuickScanner()
             }
             QuickScannerTarget.REPLENISHMENT -> {
@@ -1056,17 +1103,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _auditShelfFilter.value = info.code
                     showMessage("Regal inventure: ${info.code}")
                 } else {
-                    incrementAuditBySku(clean, 1)
+                    val (resolvedSku, _) = resolveCodeToSkuAndBox(clean)
+                    incrementAuditBySku(resolvedSku, 1)
                 }
                 if (!_quickScannerContinuous.value) {
                     closeQuickScanner()
                 }
             }
             QuickScannerTarget.MIXED_BOX_PACK -> {
-                _mixedPackPendingSku.value = clean
+                val (resolvedSku, _) = resolveCodeToSkuAndBox(clean)
+                _mixedPackPendingSku.value = resolvedSku
+                closeQuickScanner()
+            }
+            QuickScannerTarget.PAIR_BARCODE -> {
+                _pairBarcodeScannedCode.value = clean
                 closeQuickScanner()
             }
             QuickScannerTarget.NONE -> Unit
+        }
+    }
+
+    // --- PARJENJE ČRTNIH KOD ---
+    fun openPairBarcodeModal(
+        prefillBarcode: String = "",
+        prefillSku: String = "",
+        prefillBoxNum: Int = 1
+    ) {
+        _pairBarcodeModal.value = PairBarcodeRequest(
+            prefillBarcode = prefillBarcode.trim(),
+            prefillSku = prefillSku.trim(),
+            prefillBoxNum = prefillBoxNum.coerceAtLeast(1)
+        )
+    }
+
+    fun closePairBarcodeModal() { _pairBarcodeModal.value = null }
+    fun clearPairBarcodeScannedCode() { _pairBarcodeScannedCode.value = "" }
+
+    fun saveBarcodePairing(barcode: String, sku: String, boxNum: Int, label: String) {
+        viewModelScope.launch {
+            runCatching {
+                repo.pairBarcode(barcode, sku, boxNum, label)
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+                val clean = barcode.trim()
+                val curCard = _currentScanResult.value
+                if (curCard != null && curCard.barcode.equals(clean, ignoreCase = true)) {
+                    val ex = allItems.value.firstOrNull { it.sku == sku.trim() }
+                    _currentScanResult.value = curCard.copy(
+                        sku = sku.trim(),
+                        primarySku = sku.trim(),
+                        boxCurrent = boxNum.coerceAtLeast(1),
+                        boxTotal = ex?.boxTotal ?: curCard.boxTotal,
+                        existingItem = ex,
+                        nameInput = ex?.name ?: curCard.nameInput,
+                        pairedBarcodeMatch = true
+                    )
+                }
+                showMessage("Črtna koda $clean povezana z izdelkom $sku.")
+            }.onFailure {
+                feedback.vibrateShort()
+                showMessage(it.message ?: "Napaka pri povezovanju črtne kode.")
+            }
+        }
+    }
+
+    fun removeBarcodePairing(barcode: String) {
+        viewModelScope.launch {
+            runCatching {
+                repo.unpairBarcode(barcode)
+                showMessage("Povezava kode $barcode odstranjena.")
+            }.onFailure { showMessage(it.message ?: "Napaka pri brisanju povezave.") }
         }
     }
 

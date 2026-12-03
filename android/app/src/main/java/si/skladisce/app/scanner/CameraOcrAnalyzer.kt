@@ -16,10 +16,16 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.max
 
+data class DetectedHudTarget(
+    val id: String,
+    val rect: NormRect,
+    val label: String,
+    val isPrimary: Boolean,
+    val event: ScanEvent
+)
+
 data class HudOverlayState(
-    val primaryRect: NormRect? = null,
-    val primaryLabel: String = "",
-    val secondaryRects: List<NormRect> = emptyList(),
+    val targets: List<DetectedHudTarget> = emptyList(),
     val frameWidth: Int = 1,
     val frameHeight: Int = 1,
     val lastLatencyMs: Long = 0L
@@ -47,7 +53,8 @@ sealed interface ScanEvent {
 }
 
 class CameraOcrAnalyzer(
-    private val isAutoScanEnabled: () -> Boolean,
+    private val isAnalysisActive: () -> Boolean,
+    private val isAutoTriggerEnabled: () -> Boolean,
     private val onHudUpdated: (HudOverlayState) -> Unit,
     private val onScanEvent: (ScanEvent) -> Unit
 ) : ImageAnalysis.Analyzer {
@@ -81,7 +88,7 @@ class CameraOcrAnalyzer(
             return
         }
 
-        if (!isAutoScanEnabled()) {
+        if (!isAnalysisActive()) {
             imageProxy.close()
             return
         }
@@ -103,45 +110,64 @@ class CameraOcrAnalyzer(
 
             // 1. Strojno branje črtnih kod in QR kod (Zero-Copy)
             val barcodes = runCatching { Tasks.await(barcodeScanner.process(image0)) }.getOrNull().orEmpty()
-            for (b in barcodes) {
-                val raw = b.rawValue?.trim().orEmpty()
-                if (raw.isEmpty()) continue
+            if (barcodes.isNotEmpty()) {
                 val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L
+                val targets = mutableListOf<DetectedHudTarget>()
+                for ((idx, b) in barcodes.withIndex()) {
+                    val raw = b.rawValue?.trim().orEmpty()
+                    if (raw.isEmpty()) continue
+                    val bBox = b.boundingBox
+                    val normRect = if (bBox != null && uprightW > 0 && uprightH > 0) {
+                        NormRect(
+                            left = (bBox.left / uprightW.toFloat()).coerceIn(0f, 1f),
+                            top = (bBox.top / uprightH.toFloat()).coerceIn(0f, 1f),
+                            right = (bBox.right / uprightW.toFloat()).coerceIn(0f, 1f),
+                            bottom = (bBox.bottom / uprightH.toFloat()).coerceIn(0f, 1f)
+                        )
+                    } else {
+                        NormRect(0.22f, 0.34f, 0.78f, 0.66f)
+                    }
 
-                if (WarehouseOcrParser.isShelfQRCode(raw)) {
-                    onScanEvent(ScanEvent.ShelfQr(WarehouseOcrParser.parseShelfQR(raw)))
-                    return
-                }
-                val mixedId = WarehouseOcrParser.parseMixedBoxBarcode(raw)
-                if (mixedId != null) {
-                    onScanEvent(ScanEvent.MixedBox(mixedId))
-                    return
-                }
+                    val (label, event) = when {
+                        WarehouseOcrParser.isShelfQRCode(raw) -> {
+                            val info = WarehouseOcrParser.parseShelfQR(raw)
+                            "QR: ${info.code}" to ScanEvent.ShelfQr(info)
+                        }
+                        WarehouseOcrParser.parseMixedBoxBarcode(raw) != null -> {
+                            val mixedId = WarehouseOcrParser.parseMixedBoxBarcode(raw)!!
+                            "Škatla #$mixedId" to ScanEvent.MixedBox(mixedId)
+                        }
+                        else -> {
+                            "⚡ $raw" to ScanEvent.ProductBarcode(raw, b.format, normRect, uprightW, uprightH, elapsedMs)
+                        }
+                    }
 
-                val bBox = b.boundingBox
-                val normRect = if (bBox != null && uprightW > 0 && uprightH > 0) {
-                    NormRect(
-                        left = (bBox.left / uprightW.toFloat()).coerceIn(0f, 1f),
-                        top = (bBox.top / uprightH.toFloat()).coerceIn(0f, 1f),
-                        right = (bBox.right / uprightW.toFloat()).coerceIn(0f, 1f),
-                        bottom = (bBox.bottom / uprightH.toFloat()).coerceIn(0f, 1f)
+                    targets.add(
+                        DetectedHudTarget(
+                            id = "bc_${idx}_$raw",
+                            rect = normRect,
+                            label = label,
+                            isPrimary = targets.isEmpty(),
+                            event = event
+                        )
                     )
-                } else null
+                }
 
-                if (normRect != null) {
+                if (targets.isNotEmpty()) {
                     lastDetectedHudAtMs = SystemClock.elapsedRealtime()
                     onHudUpdated(
                         HudOverlayState(
-                            primaryRect = normRect,
-                            primaryLabel = "⚡ $raw (${elapsedMs}ms)",
+                            targets = targets,
                             frameWidth = uprightW,
                             frameHeight = uprightH,
                             lastLatencyMs = elapsedMs
                         )
                     )
+                    if (isAutoTriggerEnabled() || targets.first().event is ScanEvent.ShelfQr) {
+                        onScanEvent(targets.first().event)
+                    }
+                    return
                 }
-                onScanEvent(ScanEvent.ProductBarcode(raw, b.format, normRect, uprightW, uprightH, elapsedMs))
-                return
             }
 
             // 2. ML Kit OCR na 0°
@@ -209,8 +235,8 @@ class CameraOcrAnalyzer(
                 return
             }
 
-            // Kratka histereza pred skrivanjem HUD okvirja, da okvirček ne utripa
-            if (SystemClock.elapsedRealtime() - lastDetectedHudAtMs > 450L) {
+            // Stabilna histereza pred skrivanjem HUD okvirjev, da ima delavec čas pritisniti na škatlo
+            if (SystemClock.elapsedRealtime() - lastDetectedHudAtMs > 900L) {
                 onHudUpdated(HudOverlayState(frameWidth = uprightW, frameHeight = uprightH))
             }
         } catch (_: Throwable) {
@@ -222,17 +248,43 @@ class CameraOcrAnalyzer(
 
     private fun emitOcrResult(res: WarehouseScanResult, uprightW: Int, uprightH: Int, elapsedMs: Long) {
         lastDetectedHudAtMs = SystemClock.elapsedRealtime()
+        val targets = mutableListOf<DetectedHudTarget>()
+        val primaryRect = res.boxRect ?: NormRect(0.14f, 0.24f, 0.86f, 0.76f)
+        targets.add(
+            DetectedHudTarget(
+                id = "ocr_0_${res.bestSku}_${res.boxCurrent}",
+                rect = primaryRect,
+                label = "${res.bestSku} • Box ${res.boxCurrent}/${res.boxTotal}",
+                isPrimary = true,
+                event = ScanEvent.BoxOcr(res, uprightW, uprightH, elapsedMs)
+            )
+        )
+        res.otherBoxes.forEachIndexed { idx, ob ->
+            val oRect = ob.boxRect
+            if (oRect != null && ob.bestSku.isNotEmpty()) {
+                targets.add(
+                    DetectedHudTarget(
+                        id = "ocr_${idx + 1}_${ob.bestSku}_${ob.boxCurrent}",
+                        rect = oRect,
+                        label = "${ob.bestSku} • Box ${ob.boxCurrent}/${ob.boxTotal}",
+                        isPrimary = false,
+                        event = ScanEvent.BoxOcr(ob, uprightW, uprightH, elapsedMs)
+                    )
+                )
+            }
+        }
+
         onHudUpdated(
             HudOverlayState(
-                primaryRect = res.boxRect,
-                primaryLabel = "⚡ ${res.bestSku} • Box ${res.boxCurrent}/${res.boxTotal} • ${elapsedMs}ms",
-                secondaryRects = res.otherBoxes.mapNotNull { it.boxRect },
+                targets = targets,
                 frameWidth = uprightW,
                 frameHeight = uprightH,
                 lastLatencyMs = elapsedMs
             )
         )
-        onScanEvent(ScanEvent.BoxOcr(res, uprightW, uprightH, elapsedMs))
+        if (isAutoTriggerEnabled()) {
+            onScanEvent(ScanEvent.BoxOcr(res, uprightW, uprightH, elapsedMs))
+        }
     }
 
     fun close() {

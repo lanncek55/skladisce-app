@@ -129,3 +129,17 @@ data class ReceivingSessionEntity(
     val totalCompletedSets: Int = 0,
     val incompleteItemsCount: Int = 0
 )
+
+@Entity(
+    tableName = "article_barcodes",
+    indices = [
+        Index(value = ["sku"])
+    ]
+)
+data class ArticleBarcodeEntity(
+    @PrimaryKey val barcode: String,
+    val sku: String,
+    val boxNum: Int = 1,
+    val label: String = "",
+    val createdAt: String
+)

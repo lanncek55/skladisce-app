@@ -10,6 +10,7 @@ import org.junit.Test
 import si.skladisce.app.cloud.CloudApiClient
 import si.skladisce.app.data.SyncPrefs
 import si.skladisce.app.data.WarehouseRepository
+import si.skladisce.app.data.db.ArticleBarcodeEntity
 import si.skladisce.app.data.db.ArticleEntity
 import si.skladisce.app.data.db.MixedBoxEntity
 import si.skladisce.app.data.db.MovementLogEntity
@@ -178,6 +179,32 @@ class CloudSyncMergeTest {
         repo.mergeSyncPayloadJson(payload, fromCloudSync = true)
         assertEquals(8, dao.getStockById("3640200_b1_Regal F-01")?.count)
     }
+
+    @Test
+    fun `pairing barcode saves mapping and sync round trip merges barcodes via LWW`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        dao.upsertArticle(ArticleEntity("3618930", "Predalnik LIMFJORDEN", boxTotal = 2, lastUpdated = "2026-12-01T08:00:00.000Z"))
+        repo.pairBarcode("5709386189301", "3618930", boxNum = 2, label = "Škatla 2")
+
+        val paired = repo.findBarcode("5709386189301")
+        assertEquals("3618930", paired?.sku)
+        assertEquals(2, paired?.boxNum)
+
+        val remotePayload = """
+            {
+              "version": 2,
+              "barcodes": [
+                {"barcode":"5709386189999","sku":"3618930","boxNum":1,"label":"Zunanja nalepka","createdAt":"2026-12-02T09:00:00.000Z"}
+              ]
+            }
+        """.trimIndent()
+        repo.mergeSyncPayloadJson(remotePayload, fromCloudSync = true)
+        assertEquals(2, dao.getAllBarcodes().size)
+        assertEquals("3618930", repo.findBarcode("5709386189999")?.sku)
+    }
 }
 
 private class InMemorySharedPreferences : SharedPreferences {
@@ -225,6 +252,7 @@ private class InMemoryWarehouseDao : WarehouseDao {
     private val reps = linkedMapOf<Long, ReplenishmentEntity>()
     private val logs = mutableListOf<MovementLogEntity>()
     private val receiving = linkedMapOf<String, ReceivingSessionEntity>()
+    private val barcodes = linkedMapOf<String, ArticleBarcodeEntity>()
     private var logSeq = 1L
     private var repSeq = 1L
 
@@ -288,5 +316,12 @@ private class InMemoryWarehouseDao : WarehouseDao {
     override suspend fun deactivateAllReceivingSessions() {
         receiving.replaceAll { _, v -> v.copy(active = false) }
     }
+    override fun observeAllBarcodes(): Flow<List<ArticleBarcodeEntity>> = MutableStateFlow(barcodes.values.toList())
+    override suspend fun getAllBarcodes(): List<ArticleBarcodeEntity> = barcodes.values.toList()
+    override suspend fun getBarcode(barcode: String): ArticleBarcodeEntity? = barcodes[barcode]
+    override suspend fun getBarcodesForSku(sku: String): List<ArticleBarcodeEntity> = barcodes.values.filter { it.sku == sku }
+    override suspend fun upsertBarcode(entity: ArticleBarcodeEntity) { barcodes[entity.barcode] = entity }
+    override suspend fun deleteBarcode(barcode: String) { barcodes.remove(barcode) }
+    override suspend fun deleteBarcodesForSku(sku: String) { barcodes.entries.removeIf { it.value.sku == sku } }
     override suspend fun runInTransaction(block: suspend () -> Unit) { block() }
 }

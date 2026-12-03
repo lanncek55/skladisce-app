@@ -208,6 +208,14 @@ function ensure_schema(PDO $pdo, string $driver): void
             total_completed_sets INT NOT NULL DEFAULT 0,
             incomplete_items_count INT NOT NULL DEFAULT 0
         ){$engine}",
+
+        "CREATE TABLE IF NOT EXISTS article_barcodes (
+            barcode VARCHAR(128) NOT NULL PRIMARY KEY,
+            sku VARCHAR(64) NOT NULL,
+            box_num INT NOT NULL DEFAULT 1,
+            label VARCHAR(120) NOT NULL DEFAULT '',
+            created_at VARCHAR(40) NOT NULL
+        ){$engine}",
     ];
 
     foreach ($ddl as $sql) {
@@ -224,6 +232,7 @@ function ensure_schema(PDO $pdo, string $driver): void
         ['login_attempts', 'idx_attempts_lookup', 'ip_address, username, attempted_at'],
         ['replenishment_list', 'idx_rep_sku', 'sku'],
         ['replenishment_list', 'idx_rep_status', 'status'],
+        ['article_barcodes', 'idx_barcodes_sku', 'sku'],
     ];
 
     foreach ($indexes as [$tbl, $idxName, $cols]) {

@@ -156,6 +156,27 @@ interface WarehouseDao {
     @Query("UPDATE receiving_sessions SET active = 0 WHERE active = 1")
     suspend fun deactivateAllReceivingSessions()
 
+    @Query("SELECT * FROM article_barcodes ORDER BY createdAt DESC")
+    fun observeAllBarcodes(): Flow<List<ArticleBarcodeEntity>>
+
+    @Query("SELECT * FROM article_barcodes")
+    suspend fun getAllBarcodes(): List<ArticleBarcodeEntity>
+
+    @Query("SELECT * FROM article_barcodes WHERE barcode = :barcode LIMIT 1")
+    suspend fun getBarcode(barcode: String): ArticleBarcodeEntity?
+
+    @Query("SELECT * FROM article_barcodes WHERE sku = :sku")
+    suspend fun getBarcodesForSku(sku: String): List<ArticleBarcodeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBarcode(entity: ArticleBarcodeEntity)
+
+    @Query("DELETE FROM article_barcodes WHERE barcode = :barcode")
+    suspend fun deleteBarcode(barcode: String)
+
+    @Query("DELETE FROM article_barcodes WHERE sku = :sku")
+    suspend fun deleteBarcodesForSku(sku: String)
+
     @Transaction
     suspend fun runInTransaction(block: suspend () -> Unit) {
         block()

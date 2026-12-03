@@ -52,7 +52,47 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
 import kotlin.math.max
+
+private data class ViewBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = (right - left).coerceAtLeast(36f)
+    val height: Float get() = (bottom - top).coerceAtLeast(28f)
+    val centerX: Float get() = (left + right) / 2f
+    val centerY: Float get() = (top + bottom) / 2f
+}
+
+private fun projectTargetBox(
+    rect: NormRect,
+    viewW: Float,
+    viewH: Float,
+    imgW: Float,
+    imgH: Float
+): ViewBox {
+    val scale = max(viewW / imgW.coerceAtLeast(1f), viewH / imgH.coerceAtLeast(1f))
+    val renderW = imgW.coerceAtLeast(1f) * scale
+    val renderH = imgH.coerceAtLeast(1f) * scale
+    val offX = (viewW - renderW) / 2f
+    val offY = (viewH - renderH) / 2f
+
+    val padX = rect.width * 0.08f
+    val padY = rect.height * 0.14f
+    val nl = (rect.left - padX).coerceIn(0f, 1f)
+    val nt = (rect.top - padY).coerceIn(0f, 1f)
+    val nw = (rect.width + padX * 2f).coerceIn(0.05f, 1f - nl)
+    val nh = (rect.height + padY * 2f).coerceIn(0.04f, 1f - nt)
+
+    val left = (offX + nl * renderW).coerceIn(6f, (viewW - 42f).coerceAtLeast(6f))
+    val top = (offY + nt * renderH).coerceIn(6f, (viewH - 36f).coerceAtLeast(6f))
+    val boxW = (nw * renderW).coerceIn(40f, (viewW - left - 6f).coerceAtLeast(40f))
+    val boxH = (nh * renderH).coerceIn(32f, (viewH - top - 6f).coerceAtLeast(32f))
+    return ViewBox(left, top, left + boxW, top + boxH)
+}
 
 class NativeCameraController {
     internal var camera: Camera? = null
@@ -127,6 +167,7 @@ fun NativeCameraPreview(
     modifier: Modifier = Modifier,
     controller: NativeCameraController,
     isAutoScanEnabled: Boolean,
+    isAnalysisActive: Boolean = true,
     showIdleReticle: Boolean = true,
     onScanEvent: (ScanEvent) -> Unit
 ) {
@@ -136,9 +177,14 @@ fun NativeCameraPreview(
     var hudState by remember { mutableStateOf(HudOverlayState()) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
     var focusTapTimestamp by remember { mutableLongStateOf(0L) }
+    var tapWasTarget by remember { mutableStateOf(false) }
 
-    val autoScanRef = remember { mutableStateOf(isAutoScanEnabled) }
-    autoScanRef.value = isAutoScanEnabled
+    val analysisActiveRef = remember { mutableStateOf(isAnalysisActive) }
+    analysisActiveRef.value = isAnalysisActive
+    val autoTriggerRef = remember { mutableStateOf(isAutoScanEnabled) }
+    autoTriggerRef.value = isAutoScanEnabled
+    val currentHudRef = remember { mutableStateOf(HudOverlayState()) }
+    currentHudRef.value = hudState
 
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember {
@@ -154,8 +200,12 @@ fun NativeCameraPreview(
 
     val analyzer = remember {
         CameraOcrAnalyzer(
-            isAutoScanEnabled = { autoScanRef.value },
-            onHudUpdated = { newState -> hudState = newState },
+            isAnalysisActive = { analysisActiveRef.value },
+            isAutoTriggerEnabled = { autoTriggerRef.value },
+            onHudUpdated = { newState ->
+                currentHudRef.value = newState
+                hudState = newState
+            },
             onScanEvent = onScanEvent
         )
     }
@@ -191,8 +241,39 @@ fun NativeCameraPreview(
                 controller.camera = cam
                 controller.imageCapture = imageCapture
 
-                previewView.setOnTouchListener { _, event ->
+                previewView.setOnTouchListener { view, event ->
                     if (event.action == MotionEvent.ACTION_DOWN) {
+                        val hud = currentHudRef.value
+                        val viewW = view.width.toFloat()
+                        val viewH = view.height.toFloat()
+                        if (hud.targets.isNotEmpty() && viewW > 0f && viewH > 0f) {
+                            val pad = 28f
+                            val hits = hud.targets.mapNotNull { target ->
+                                val vb = projectTargetBox(
+                                    target.rect,
+                                    viewW,
+                                    viewH,
+                                    hud.frameWidth.toFloat(),
+                                    hud.frameHeight.toFloat()
+                                )
+                                val inBox = event.x in (vb.left - pad)..(vb.right + pad) &&
+                                    event.y in (vb.top - pad)..(vb.bottom + pad)
+                                if (inBox) {
+                                    val d = hypot((event.x - vb.centerX).toDouble(), (event.y - vb.centerY).toDouble())
+                                    target to d
+                                } else null
+                            }
+                            val best = hits.minByOrNull { it.second }?.first
+                            if (best != null) {
+                                tapWasTarget = true
+                                focusTapOffset = Offset(event.x, event.y)
+                                focusTapTimestamp = System.currentTimeMillis()
+                                onScanEvent(best.event)
+                                return@setOnTouchListener true
+                            }
+                        }
+
+                        tapWasTarget = false
                         focusTapOffset = Offset(event.x, event.y)
                         focusTapTimestamp = System.currentTimeMillis()
                         val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
@@ -243,86 +324,62 @@ fun NativeCameraPreview(
 
             val imgW = hudState.frameWidth.coerceAtLeast(1).toFloat()
             val imgH = hudState.frameHeight.coerceAtLeast(1).toFloat()
-            val scale = max(viewW / imgW, viewH / imgH)
-            val renderW = imgW * scale
-            val renderH = imgH * scale
-            val offX = (viewW - renderW) / 2f
-            val offY = (viewH - renderH) / 2f
 
-            // Sekundarne zaznane škatle v kadru (oranžni črtkani okviri)
-            for (secRect in hudState.secondaryRects) {
-                val l = (offX + secRect.left * renderW).coerceIn(4f, viewW - 24f)
-                val t = (offY + secRect.top * renderH).coerceIn(4f, viewH - 24f)
-                val w = (secRect.width * renderW).coerceIn(24f, viewW - l)
-                val h = (secRect.height * renderH).coerceIn(20f, viewH - t)
-                drawRoundRect(
-                    color = Color(0xFFF59E0B),
-                    topLeft = Offset(l, t),
-                    size = Size(w, h),
-                    cornerRadius = CornerRadius(12f, 12f),
-                    style = Stroke(
-                        width = 3f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
-                    )
-                )
-            }
+            val orderedTargets = hudState.targets.sortedBy { if (it.isPrimary) 1 else 0 }
+            if (orderedTargets.isNotEmpty()) {
+                for (target in orderedTargets) {
+                    val vb = projectTargetBox(target.rect, viewW, viewH, imgW, imgH)
+                    val borderColor = if (target.isPrimary) Color(0xFF10B981) else Color(0xFFF59E0B)
+                    val fillColor = if (target.isPrimary) Color(0x2810B981) else Color(0x22F59E0B)
+                    val pillBg = if (target.isPrimary) Color(0xFF34D399) else Color(0xFFFBBF24)
 
-            val pRect = hudState.primaryRect
-            if (pRect != null) {
-                val padX = pRect.width * 0.08f
-                val padY = pRect.height * 0.14f
-                val nl = (pRect.left - padX).coerceIn(0f, 1f)
-                val nt = (pRect.top - padY).coerceIn(0f, 1f)
-                val nw = (pRect.width + padX * 2f).coerceIn(0.05f, 1f - nl)
-                val nh = (pRect.height + padY * 2f).coerceIn(0.04f, 1f - nt)
-
-                val left = (offX + nl * renderW).coerceIn(6f, viewW - 40f)
-                val top = (offY + nt * renderH).coerceIn(6f, viewH - 40f)
-                val boxW = (nw * renderW).coerceIn(40f, viewW - left - 6f)
-                val boxH = (nh * renderH).coerceIn(32f, viewH - top - 6f)
-
-                drawRoundRect(
-                    color = Color(0x2610B981),
-                    topLeft = Offset(left, top),
-                    size = Size(boxW, boxH),
-                    cornerRadius = CornerRadius(14f, 14f)
-                )
-                drawRoundRect(
-                    color = Color(0xFF10B981),
-                    topLeft = Offset(left, top),
-                    size = Size(boxW, boxH),
-                    cornerRadius = CornerRadius(14f, 14f),
-                    style = Stroke(width = 4.5f)
-                )
-
-                // Kotni poudarki
-                val cLen = 22f
-                val cornerColor = Color(0xFF34D399)
-                drawLine(cornerColor, Offset(left, top + cLen), Offset(left, top), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left, top), Offset(left + cLen, top), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left + boxW - cLen, top), Offset(left + boxW, top), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left + boxW, top), Offset(left + boxW, top + cLen), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left, top + boxH - cLen), Offset(left, top + boxH), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left, top + boxH), Offset(left + cLen, top + boxH), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left + boxW - cLen, top + boxH), Offset(left + boxW, top + boxH), 7f, StrokeCap.Round)
-                drawLine(cornerColor, Offset(left + boxW, top + boxH - cLen), Offset(left + boxW, top + boxH), 7f, StrokeCap.Round)
-
-                if (hudState.primaryLabel.isNotBlank()) {
-                    val measured = textMeasurer.measure(
-                        text = hudState.primaryLabel,
-                        style = TextStyle(color = Color(0xFF042F2E), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
-                    )
-                    val pillW = measured.size.width + 20f
-                    val pillH = measured.size.height + 10f
-                    val pillY = (top - pillH - 6f).coerceAtLeast(6f)
-                    val pillX = left.coerceAtMost((viewW - pillW - 6f).coerceAtLeast(6f))
                     drawRoundRect(
-                        color = Color(0xFF34D399),
-                        topLeft = Offset(pillX, pillY),
-                        size = Size(pillW, pillH),
-                        cornerRadius = CornerRadius(10f, 10f)
+                        color = fillColor,
+                        topLeft = Offset(vb.left, vb.top),
+                        size = Size(vb.width, vb.height),
+                        cornerRadius = CornerRadius(14f, 14f)
                     )
-                    drawText(measured, topLeft = Offset(pillX + 10f, pillY + 5f))
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = Offset(vb.left, vb.top),
+                        size = Size(vb.width, vb.height),
+                        cornerRadius = CornerRadius(14f, 14f),
+                        style = Stroke(
+                            width = if (target.isPrimary) 4.5f else 3.5f,
+                            pathEffect = if (target.isPrimary) null else PathEffect.dashPathEffect(floatArrayOf(14f, 8f), 0f)
+                        )
+                    )
+
+                    if (target.isPrimary) {
+                        val cLen = 22f
+                        val cc = Color(0xFF34D399)
+                        drawLine(cc, Offset(vb.left, vb.top + cLen), Offset(vb.left, vb.top), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.left, vb.top), Offset(vb.left + cLen, vb.top), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.right - cLen, vb.top), Offset(vb.right, vb.top), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.right, vb.top), Offset(vb.right, vb.top + cLen), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.left, vb.bottom - cLen), Offset(vb.left, vb.bottom), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.left, vb.bottom), Offset(vb.left + cLen, vb.bottom), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.right - cLen, vb.bottom), Offset(vb.right, vb.bottom), 7f, StrokeCap.Round)
+                        drawLine(cc, Offset(vb.right, vb.bottom - cLen), Offset(vb.right, vb.bottom), 7f, StrokeCap.Round)
+                    }
+
+                    if (target.label.isNotBlank()) {
+                        val measured = textMeasurer.measure(
+                            text = target.label,
+                            style = TextStyle(color = Color(0xFF042F2E), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                        )
+                        val pillW = measured.size.width + 20f
+                        val pillH = measured.size.height + 10f
+                        val pillY = (vb.top - pillH - 6f).coerceAtLeast(6f)
+                        val pillX = vb.left.coerceAtMost((viewW - pillW - 6f).coerceAtLeast(6f))
+                        drawRoundRect(
+                            color = pillBg,
+                            topLeft = Offset(pillX, pillY),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(10f, 10f)
+                        )
+                        drawText(measured, topLeft = Offset(pillX + 10f, pillY + 5f))
+                    }
                 }
             } else if (showIdleReticle) {
                 // Vizir v pripravljenosti
@@ -348,7 +405,7 @@ fun NativeCameraPreview(
                 drawLine(cColor, Offset(gx + guideW - cLen, gy + guideH), Offset(gx + guideW, gy + guideH), 6f, StrokeCap.Round)
                 drawLine(cColor, Offset(gx + guideW, gy + guideH - cLen), Offset(gx + guideW, gy + guideH), 6f, StrokeCap.Round)
 
-                if (isAutoScanEnabled) {
+                if (isAnalysisActive) {
                     val ly = gy + 12f + (guideH - 24f) * laserProgress
                     drawLine(
                         color = Color(0xAA38BDF8),
@@ -360,14 +417,14 @@ fun NativeCameraPreview(
                 }
             }
 
-            // Krog za Tap-to-Focus
+            // Krog za Tap-to-Select ali Tap-to-Focus
             val tapPos = focusTapOffset
-            if (tapPos != null && System.currentTimeMillis() - focusTapTimestamp < 1200L) {
+            if (tapPos != null && System.currentTimeMillis() - focusTapTimestamp < 1000L) {
                 drawCircle(
-                    color = Color(0xFF38BDF8),
-                    radius = 36f,
+                    color = if (tapWasTarget) Color(0xFF34D399) else Color(0xFF38BDF8),
+                    radius = if (tapWasTarget) 44f else 36f,
                     center = tapPos,
-                    style = Stroke(width = 3.5f)
+                    style = Stroke(width = 4f)
                 )
             }
         }

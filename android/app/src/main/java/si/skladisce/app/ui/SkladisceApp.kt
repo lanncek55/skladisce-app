@@ -64,6 +64,7 @@ import si.skladisce.app.ui.modals.CloudSyncDialog
 import si.skladisce.app.ui.modals.ConsolidationDialog
 import si.skladisce.app.ui.modals.MixedBoxesDialog
 import si.skladisce.app.ui.modals.MoveStockDialog
+import si.skladisce.app.ui.modals.PairBarcodeDialog
 import si.skladisce.app.ui.modals.QuickCameraScannerDialog
 import si.skladisce.app.ui.modals.QuickStockChangeDialog
 import si.skladisce.app.ui.modals.ReceiptDispatchDialog
@@ -99,6 +100,10 @@ fun SkladisceApp(viewModel: MainViewModel) {
     val showMixedBoxes by viewModel.mixedBoxesModalOpen.collectAsState()
     val showBleModal by viewModel.showBleModal.collectAsState()
     val showCloudModal by viewModel.showCloudModal.collectAsState()
+    val allItems by viewModel.allItems.collectAsState()
+    val allBarcodes by viewModel.allBarcodes.collectAsState()
+    val pairBarcodeReq by viewModel.pairBarcodeModal.collectAsState()
+    val pairBarcodeScanned by viewModel.pairBarcodeScannedCode.collectAsState()
     val quickScannerTarget by viewModel.quickScannerTarget.collectAsState()
     val quickScannerContinuous by viewModel.quickScannerContinuous.collectAsState()
     val pendingImportJson by viewModel.pendingBackupImportJson.collectAsState()
@@ -250,9 +255,17 @@ fun SkladisceApp(viewModel: MainViewModel) {
 
     // --- HOST MODALNIH OKEN IN HITREGA KAMERSKEGA SKENERJA ---
     addEditModal?.let { req ->
+        val itemBarcodes = req.existingItem?.let { ex -> allBarcodes.filter { it.sku == ex.sku } }.orEmpty()
         AddEditItemDialog(
             request = req,
             warehouses = warehouses.map { it.id to it.name },
+            pairedBarcodes = itemBarcodes,
+            onOpenPairForItem = {
+                req.existingItem?.let { ex ->
+                    viewModel.openPairBarcodeModal(prefillSku = ex.sku, prefillBoxNum = 1)
+                }
+            },
+            onUnpairBarcode = { viewModel.removeBarcodePairing(it) },
             onGenerateSku = { viewModel.generateRandom7DigitSku() },
             onDismiss = { viewModel.closeAddEditModal() },
             onSave = { isEdit, sku, name, cat, bt, minQ, sc, sl, ct, pwh, unit, notes, boxes ->
@@ -343,6 +356,20 @@ fun SkladisceApp(viewModel: MainViewModel) {
             onSyncNow = { viewModel.syncCloudNow() },
             onLogout = { viewModel.logoutCloud() },
             onToggleAutoSync = { viewModel.setCloudAutoSync(it) }
+        )
+    }
+
+    pairBarcodeReq?.let { req ->
+        PairBarcodeDialog(
+            request = req,
+            allItems = allItems,
+            barcodes = allBarcodes,
+            scannedCode = pairBarcodeScanned,
+            onClearScannedCode = { viewModel.clearPairBarcodeScannedCode() },
+            onRequestScanBarcode = { viewModel.openQuickScanner(QuickScannerTarget.PAIR_BARCODE, continuous = false) },
+            onSave = { bc, sku, boxNum, label -> viewModel.saveBarcodePairing(bc, sku, boxNum, label) },
+            onDelete = { viewModel.removeBarcodePairing(it) },
+            onDismiss = { viewModel.closePairBarcodeModal() }
         )
     }
 

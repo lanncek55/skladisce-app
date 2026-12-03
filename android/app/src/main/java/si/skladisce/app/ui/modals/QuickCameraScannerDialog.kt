@@ -88,6 +88,7 @@ fun QuickCameraScannerDialog(
         QuickScannerTarget.REPLENISHMENT -> "Skeniraj cenovko / kodo s police"
         QuickScannerTarget.AUDIT -> "Skeniraj artikel ali QR regala za inventuro"
         QuickScannerTarget.MIXED_BOX_PACK -> "Skeniraj artikel za dodajanje v mešano škatlo"
+        QuickScannerTarget.PAIR_BARCODE -> "Skeniraj črtno kodo za povezavo z artiklom"
         QuickScannerTarget.NONE -> ""
     }
 

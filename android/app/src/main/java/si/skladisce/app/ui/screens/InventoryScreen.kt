@@ -206,6 +206,9 @@ fun InventoryScreen(viewModel: MainViewModel) {
                     QuickActionPill("➕ Nov artikel", SkladisceColors.Primary) {
                         viewModel.openAddItemModal()
                     }
+                    QuickActionPill("🔗 Črtne kode", SkladisceColors.Primary) {
+                        viewModel.openPairBarcodeModal()
+                    }
                     QuickActionPill("📦 Mešane (${mixedBoxes.size})", SkladisceColors.Primary) {
                         viewModel.openMixedBoxesModal(0)
                     }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import si.skladisce.app.data.db.ArticleBarcodeEntity
 import si.skladisce.app.data.model.ShelfLocEntry
 import si.skladisce.app.ui.AddEditModalRequest
 import si.skladisce.app.ui.theme.SkladisceCard
@@ -57,6 +59,9 @@ private data class EditableShelfRow(
 fun AddEditItemDialog(
     request: AddEditModalRequest,
     warehouses: List<Pair<String, String>>,
+    pairedBarcodes: List<ArticleBarcodeEntity> = emptyList(),
+    onOpenPairForItem: () -> Unit = {},
+    onUnpairBarcode: (String) -> Unit = {},
     onGenerateSku: () -> String,
     onDismiss: () -> Unit,
     onSave: (
@@ -320,6 +325,42 @@ fun AddEditItemDialog(
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
+                }
+
+                if (isEdit) {
+                    SkladisceCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(Icons.Default.Link, contentDescription = null, tint = SkladisceColors.Primary)
+                                    Text("Povezane črtne kode (${pairedBarcodes.size})", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                }
+                                TextButton(onClick = onOpenPairForItem, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                    Text("+ Poveži kodo", color = SkladisceColors.Primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            if (pairedBarcodes.isEmpty()) {
+                                Text("Ni povezanih črtnih kod.", color = SkladisceColors.TextDim, fontSize = 11.5.sp)
+                            } else {
+                                pairedBarcodes.forEach { bc ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("${bc.barcode} (Šk. ${bc.boxNum})", color = SkladisceColors.Primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        IconButton(onClick = { onUnpairBarcode(bc.barcode) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Odstrani kodo", tint = SkladisceColors.Danger)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 OutlinedTextField(

@@ -11,13 +11,19 @@ if (!empty($cfg['force_https']) && !is_https_request() && !empty($_SERVER['HTTP_
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: DENY');
 header('Referrer-Policy: same-origin');
+header('Cache-Control: no-store, no-cache, must-revalidate');
+header('Pragma: no-cache');
+$vCss = (int) @filemtime(__DIR__ . '/assets/app.css');
+$vBc  = (int) @filemtime(__DIR__ . '/assets/barcode-scanner.js');
+$vRec = (int) @filemtime(__DIR__ . '/assets/receipt-scanner.js');
+$vApp = (int) @filemtime(__DIR__ . '/assets/app.js');
 ?><!DOCTYPE html>
 <html lang="sl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Skladišče – Spletna izdaja &amp; inventura</title>
-    <link rel="stylesheet" href="assets/app.css">
+    <link rel="stylesheet" href="assets/app.css?v=<?= $vCss ?>">
 </head>
 <body>
     <div id="appRoot">
@@ -27,7 +33,10 @@ header('Referrer-Policy: same-origin');
         </div>
     </div>
 
+    <div id="modalHost" class="modal-host"></div>
     <div id="toastHost" class="toast-host" aria-live="polite"></div>
-    <script src="assets/app.js" defer></script>
+    <script src="assets/barcode-scanner.js?v=<?= $vBc ?>" defer></script>
+    <script src="assets/receipt-scanner.js?v=<?= $vRec ?>" defer></script>
+    <script src="assets/app.js?v=<?= $vApp ?>" defer></script>
 </body>
 </html>

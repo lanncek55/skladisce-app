@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.ReceiptLong
@@ -163,6 +164,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxSize(),
                     controller = cameraController,
                     isAutoScanEnabled = isAutoScan && scanCard == null,
+                    isAnalysisActive = scanCard == null,
                     showIdleReticle = scanCard == null,
                     onScanEvent = { event -> viewModel.onScannerEvent(event) }
                 )
@@ -194,7 +196,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .background(if (isAutoScan) Color(0xCC064E3B) else Color(0xCC1E293B))
+                        .background(if (isAutoScan) Color(0xCC064E3B) else Color(0xCC0C4A6E))
                         .clickable { viewModel.toggleAutoScan() }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -204,10 +206,10 @@ fun ScannerScreen(viewModel: MainViewModel) {
                         modifier = Modifier
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(if (isAutoScan) SkladisceColors.Success else SkladisceColors.TextDim)
+                            .background(if (isAutoScan) SkladisceColors.Success else SkladisceColors.Primary)
                     )
                     Text(
-                        if (isAutoScan) "SAMODEJNO: VKLOP" else "SAMODEJNO: IZK.",
+                        if (isAutoScan) "⚡ SAMODEJNO" else "👆 TAP NA ŠKATLO",
                         color = Color.White,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold
@@ -238,6 +240,24 @@ fun ScannerScreen(viewModel: MainViewModel) {
                         bgColor = if (cameraController.zoomFactor > 1f) Color(0xCC0369A1) else Color(0xCC0F172A),
                         textColor = Color.White,
                         onClick = { cameraController.cycleZoom() }
+                    )
+                }
+            }
+
+            if (!isAutoScan && scanCard == null && hasCameraPermission && !isStaticBusy) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xBB0F172A))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        "Tapni željeni okvir škatle ali kode za izbiro",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
@@ -319,7 +339,8 @@ fun ScannerScreen(viewModel: MainViewModel) {
                 onMultiplierChange = { viewModel.updateScanCardMultiplier(it) },
                 onReceive = { viewModel.executeScannerStockChange(isReceive = true) },
                 onIssue = { viewModel.executeScannerStockChange(isReceive = false) },
-                onOpenFullAdd = { viewModel.openAddModalFromScanCard() }
+                onOpenFullAdd = { viewModel.openAddModalFromScanCard() },
+                onPairBarcode = { viewModel.openPairBarcodeModal(prefillBarcode = card.barcode) }
             )
         }
 
@@ -425,7 +446,8 @@ private fun ScanResultConfirmCard(
     onMultiplierChange: (Int) -> Unit,
     onReceive: () -> Unit,
     onIssue: () -> Unit,
-    onOpenFullAdd: () -> Unit
+    onOpenFullAdd: () -> Unit,
+    onPairBarcode: () -> Unit
 ) {
     val totalDelta = card.multiplier * card.piecesPerBox
 
@@ -499,6 +521,26 @@ private fun ScanResultConfirmCard(
                     SkladisceColors.Success,
                     SkladisceColors.SuccessBg
                 )
+            }
+
+            if (card.barcode.isNotBlank()) {
+                if (card.pairedBarcodeMatch) {
+                    StatusPill(
+                        "🔗 Povezana koda: ${card.barcode}",
+                        SkladisceColors.Primary,
+                        Color(0x2238BDF8)
+                    )
+                } else {
+                    OutlinedButton(
+                        onClick = onPairBarcode,
+                        border = BorderStroke(1.dp, SkladisceColors.Primary.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp), tint = SkladisceColors.Primary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Poveži črtno kodo ${card.barcode} z izdelkom", color = SkladisceColors.Primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
             }
 
             // Izbira skladišča

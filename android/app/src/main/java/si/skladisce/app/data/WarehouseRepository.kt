@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import si.skladisce.app.data.db.ArticleBarcodeEntity
 import si.skladisce.app.data.db.ArticleEntity
 import si.skladisce.app.data.db.MixedBoxEntity
 import si.skladisce.app.data.db.MovementLogEntity
@@ -76,6 +77,44 @@ class WarehouseRepository(
 
     val archivedReceivingSessions: Flow<List<ReceivingSessionModel>> =
         dao.observeArchivedReceivingSessions().map { list -> list.map(::toReceivingModel) }
+
+    val barcodes: Flow<List<ArticleBarcodeEntity>> = dao.observeAllBarcodes()
+
+    suspend fun findBarcode(barcode: String): ArticleBarcodeEntity? {
+        val clean = barcode.trim()
+        if (clean.isEmpty()) return null
+        return dao.getBarcode(clean)
+    }
+
+    suspend fun pairBarcode(barcode: String, sku: String, boxNum: Int = 1, label: String = "") {
+        val cleanCode = barcode.trim()
+        val cleanSku = sku.trim()
+        require(cleanCode.isNotEmpty()) { "Vnesi ali poskeniraj črtno kodo." }
+        require(cleanSku.isNotEmpty()) { "Izberi artikel za povezavo." }
+
+        val now = WarehouseBusinessLogic.isoNow()
+        dao.runInTransaction {
+            val art = dao.getArticle(cleanSku)
+                ?: throw IllegalArgumentException("Artikel $cleanSku ne obstaja v bazi.")
+            dao.upsertBarcode(
+                ArticleBarcodeEntity(
+                    barcode = cleanCode,
+                    sku = cleanSku,
+                    boxNum = max(1, min(art.boxTotal, boxNum)),
+                    label = label.trim(),
+                    createdAt = now
+                )
+            )
+        }
+        notifyMutated()
+    }
+
+    suspend fun unpairBarcode(barcode: String) {
+        val clean = barcode.trim()
+        if (clean.isEmpty()) return
+        dao.deleteBarcode(clean)
+        notifyMutated()
+    }
 
     suspend fun initializeAppDatabase() {
         DemoCatalogSeeder.ensureDefaultWarehouses(dao)
@@ -286,6 +325,7 @@ class WarehouseRepository(
                 dao.deleteArticle(cleanSku)
             }
             dao.deleteStocksForSku(cleanSku)
+            dao.deleteBarcodesForSku(cleanSku)
         }
         notifyMutated()
     }
@@ -1152,6 +1192,7 @@ class WarehouseRepository(
         val mixed = dao.getAllMixedBoxes()
         val reps = dao.getAllReplenishments()
         val recSessions = dao.getAllReceivingSessions()
+        val barcodes = dao.getAllBarcodes()
         val allLogs = dao.getAllLogs()
         val logsToInclude = if (includeAllLogs) allLogs else allLogs.take(400)
 
@@ -1166,6 +1207,7 @@ class WarehouseRepository(
         root.add("articles", gson.toJsonTree(articles))
         root.add("stockLocations", gson.toJsonTree(stocks))
         root.add("receivingSessions", gson.toJsonTree(recSessions))
+        root.add("barcodes", gson.toJsonTree(barcodes))
 
         val mixedJsonArr = JsonArray()
         for (m in mixed) {
@@ -1505,6 +1547,29 @@ class WarehouseRepository(
                                 incompleteItemsCount = max(0, o.int("incompleteItemsCount", 0))
                             )
                         )
+                    }
+                }
+            }
+
+            // 4c. Article Barcodes merge (LWW po createdAt)
+            root.getAsJsonArray("barcodes")?.forEach { el ->
+                val o = el.asJsonObject
+                val code = o.str("barcode").trim()
+                val sku = o.str("sku").trim()
+                if (code.isNotEmpty() && sku.isNotEmpty()) {
+                    val created = o.str("createdAt").ifBlank { WarehouseBusinessLogic.isoNow() }
+                    val existing = dao.getBarcode(code)
+                    if (existing == null || parseIsoMillis(created) >= parseIsoMillis(existing.createdAt)) {
+                        dao.upsertBarcode(
+                            ArticleBarcodeEntity(
+                                barcode = code,
+                                sku = sku,
+                                boxNum = max(1, o.int("boxNum", 1)),
+                                label = o.str("label"),
+                                createdAt = created
+                            )
+                        )
+                        updatedRecords++
                     }
                 }
             }

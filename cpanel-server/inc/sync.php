@@ -148,10 +148,21 @@ function build_inventory_view(PDO $pdo): array
 {
     $articles = $pdo->query('SELECT * FROM articles ORDER BY name ASC')->fetchAll();
     $stocks   = $pdo->query('SELECT * FROM stock_locations')->fetchAll();
+    $bcRows   = $pdo->query('SELECT * FROM article_barcodes ORDER BY box_num ASC, created_at DESC')->fetchAll();
 
     $bySku = [];
     foreach ($stocks as $st) {
         $bySku[$st['sku']][] = $st;
+    }
+    $barcodesBySku = [];
+    foreach ($bcRows as $bc) {
+        $barcodesBySku[$bc['sku']][] = [
+            'barcode'   => (string) $bc['barcode'],
+            'sku'       => (string) $bc['sku'],
+            'boxNum'    => max(1, (int) $bc['box_num']),
+            'label'     => (string) $bc['label'],
+            'createdAt' => (string) $bc['created_at'],
+        ];
     }
 
     $result = [];
@@ -296,6 +307,7 @@ function build_inventory_view(PDO $pdo): array
             'neededForShelf'   => max(0, $shelfCap - $storeQty),
             'isLowStock'       => ($minQty > 0 && $completeSets <= $minQty),
             'mixedBoxIds'      => array_keys($mixedIds),
+            'barcodes'         => $barcodesBySku[$sku] ?? [],
             'breakdown'        => $breakdown,
         ];
     }
@@ -433,6 +445,15 @@ function build_sync_payload(PDO $pdo, bool $includeAllLogs = false): array
         'timestamp'    => (string) $l['timestamp'],
     ], $logRows);
 
+    $bcRows = $pdo->query('SELECT * FROM article_barcodes ORDER BY created_at DESC')->fetchAll();
+    $bcOut  = array_map(fn($bc) => [
+        'barcode'   => (string) $bc['barcode'],
+        'sku'       => (string) $bc['sku'],
+        'boxNum'    => max(1, (int) $bc['box_num']),
+        'label'     => (string) $bc['label'],
+        'createdAt' => (string) $bc['created_at'],
+    ], $bcRows);
+
     return [
         'version'           => 2,
         'deviceId'          => 'SRV',
@@ -447,6 +468,7 @@ function build_sync_payload(PDO $pdo, bool $includeAllLogs = false): array
         'mixedBoxes'        => $mixedOut,
         'replenishmentList' => $repOut,
         'receivingSessions' => $recOut,
+        'barcodes'          => $bcOut,
         'logs'              => $logsOut,
     ];
 }
@@ -790,6 +812,34 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             }
         }
 
+        // 4c. Povezane črtne kode (LWW po createdAt)
+        $barcodesCount = 0;
+        $incBarcodes = is_array($payload['barcodes'] ?? null) ? $payload['barcodes'] : [];
+        $stmtGetBc = $pdo->prepare('SELECT created_at FROM article_barcodes WHERE barcode = ?');
+        foreach ($incBarcodes as $bc) {
+            if (!is_array($bc)) {
+                continue;
+            }
+            $code = trim((string) ($bc['barcode'] ?? ''));
+            $sku  = trim((string) ($bc['sku'] ?? ''));
+            if ($code === '' || $sku === '') {
+                continue;
+            }
+            $createdAt = trim((string) ($bc['createdAt'] ?? '')) ?: $now;
+            $stmtGetBc->execute([$code]);
+            $ex = $stmtGetBc->fetch();
+            if (!$ex || parse_iso_millis($createdAt) >= parse_iso_millis((string) $ex['created_at'])) {
+                db_upsert($pdo, 'article_barcodes', [
+                    'barcode'    => $code,
+                    'sku'        => $sku,
+                    'box_num'    => max(1, (int) ($bc['boxNum'] ?? 1)),
+                    'label'      => substr(trim((string) ($bc['label'] ?? '')), 0, 120),
+                    'created_at' => $createdAt,
+                ], ['barcode']);
+                $barcodesCount++;
+            }
+        }
+
         // 5. Dnevnik premikov (deduplikacija + CRDT delta samo za neposodobljene lokacije)
         $existingKeys = [];
         foreach ($pdo->query('SELECT dedup_key FROM logs')->fetchAll() as $lk) {
@@ -865,7 +915,7 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             }
         }
 
-        $totalChanges = $addedArticles + $updatedRecords + $addedLogs + $mixedCount + $repCount + $warehousesCount + $receivingCount;
+        $totalChanges = $addedArticles + $updatedRecords + $addedLogs + $mixedCount + $repCount + $warehousesCount + $receivingCount + $barcodesCount;
         $meta = $totalChanges > 0 ? bump_server_sync_meta($pdo, $actorName) : get_sync_meta_info($pdo);
 
         $pdo->commit();
@@ -884,6 +934,119 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
         'replenishments'    => $repCount,
         'warehouses'        => $warehousesCount,
         'receivingSessions' => $receivingCount,
+        'barcodes'          => $barcodesCount,
         'syncMeta'          => $meta,
+    ];
+}
+
+function resolve_sku_or_barcode(PDO $pdo, string $codeOrSku): string
+{
+    $clean = trim($codeOrSku);
+    if ($clean === '') {
+        return '';
+    }
+    $stmt = $pdo->prepare('SELECT sku FROM articles WHERE sku = ? LIMIT 1');
+    $stmt->execute([$clean]);
+    if ($stmt->fetch()) {
+        return $clean;
+    }
+    $bcStmt = $pdo->prepare('SELECT sku FROM article_barcodes WHERE barcode = ? LIMIT 1');
+    $bcStmt->execute([$clean]);
+    $mapped = $bcStmt->fetchColumn();
+    return $mapped !== false ? (string) $mapped : $clean;
+}
+
+function compute_scattered_items(array $inventoryItems): array
+{
+    $out = [];
+    foreach ($inventoryItems as $it) {
+        $shelves = [];
+        foreach ($it['breakdown'] ?? [] as $b) {
+            foreach ($b['locations'] ?? [] as $loc) {
+                $name = trim((string) ($loc['name'] ?? ''));
+                if ($name !== '' && $name !== 'Brez lokacije' && ((int) ($loc['count'] ?? 0)) > 0) {
+                    $shelves[$name] = true;
+                }
+            }
+        }
+        if (count($shelves) > 1) {
+            $out[] = [
+                'sku'             => $it['sku'],
+                'name'            => $it['name'],
+                'category'        => $it['category'],
+                'boxTotal'        => $it['boxTotal'],
+                'completeSets'    => $it['completeSets'],
+                'distinctShelves' => array_keys($shelves),
+            ];
+        }
+    }
+    return $out;
+}
+
+function get_dashboard_summary(PDO $pdo): array
+{
+    $items           = build_inventory_view($pdo);
+    $incompleteItems = array_values(array_filter($items, fn($i) => !empty($i['hasIncomplete'])));
+    $lowStockItems   = array_values(array_filter($items, fn($i) => !empty($i['isLowStock'])));
+    $scatteredItems  = compute_scattered_items($items);
+
+    $totalCompleteSets = 0;
+    foreach ($items as $it) {
+        $totalCompleteSets += (int) ($it['completeSets'] ?? 0);
+    }
+
+    $barcodesCount = (int) $pdo->query('SELECT COUNT(*) FROM article_barcodes')->fetchColumn();
+    $pendingRep    = (int) $pdo->query("SELECT COUNT(*) FROM replenishment_list WHERE status = 'pending'")->fetchColumn();
+    $mixedCount    = (int) $pdo->query('SELECT COUNT(*) FROM mixed_boxes')->fetchColumn();
+
+    $recentLogsRows = $pdo->query('SELECT * FROM logs ORDER BY timestamp DESC, id DESC LIMIT 12')->fetchAll();
+    $recentLogs = array_map(fn($l) => [
+        'id'           => (int) $l['id'],
+        'sku'          => (string) $l['sku'],
+        'itemName'     => (string) $l['item_name'],
+        'boxNum'       => (int) $l['box_num'],
+        'shelf'        => (string) $l['shelf'],
+        'changeType'   => (string) $l['change_type'],
+        'changeAmount' => (int) $l['change_amount'],
+        'resultingQty' => (int) $l['resulting_qty'],
+        'note'         => (string) $l['note'],
+        'deviceId'     => (string) $l['device_id'],
+        'userName'     => (string) $l['user_name'],
+        'timestamp'    => (string) $l['timestamp'],
+    ], $recentLogsRows);
+
+    $recentDevRows = $pdo->query(
+        'SELECT t.device_id, t.device_name, t.last_used_at, u.username, u.display_name
+         FROM api_tokens t
+         JOIN users u ON u.id = t.user_id
+         WHERE t.revoked = 0
+         ORDER BY COALESCE(t.last_used_at, t.created_at) DESC
+         LIMIT 8'
+    )->fetchAll();
+    $recentDevices = array_map(fn($d) => [
+        'deviceId'    => (string) $d['device_id'],
+        'deviceName'  => (string) $d['device_name'],
+        'lastUsedAt'  => $d['last_used_at'],
+        'username'    => (string) $d['username'],
+        'displayName' => (string) $d['display_name'],
+    ], $recentDevRows);
+
+    return [
+        'kpis' => [
+            'articlesCount'        => count($items),
+            'completeSetsTotal'    => $totalCompleteSets,
+            'lowStockCount'        => count($lowStockItems),
+            'incompleteCount'      => count($incompleteItems),
+            'scatteredCount'       => count($scatteredItems),
+            'barcodesCount'        => $barcodesCount,
+            'pendingReplenishCount'=> $pendingRep,
+            'mixedBoxesCount'      => $mixedCount,
+        ],
+        'incompleteItems' => array_slice($incompleteItems, 0, 20),
+        'lowStockItems'   => array_slice($lowStockItems, 0, 20),
+        'scatteredItems'  => array_slice($scatteredItems, 0, 20),
+        'recentLogs'      => $recentLogs,
+        'recentDevices'   => $recentDevices,
+        'syncMeta'        => get_sync_meta_info($pdo),
     ];
 }

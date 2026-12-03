@@ -1,22 +1,35 @@
 (() => {
     'use strict';
 
+    const THEME_KEY = 'skladisce_theme_v1';
+    const AUDIT_DRAFT_KEY = 'skladisce_audit_draft_v1';
+
     const state = {
         loading: true,
         needsSetup: false,
         user: null,
         csrfToken: '',
         syncMeta: null,
-        activeTab: 'izdaja', // izdaja | inventura | zaloga | premiki | uporabniki
+        syncDirtyNotice: false,
+        theme: localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark',
+        activeTab: 'pregled', // pregled | izdaja | inventura | zaloga | police | premiki | uporabniki
+
+        dashboard: null,
         warehouses: [],
         items: [],
         logs: [],
+        barcodes: [],
+        replenishments: [],
+        mixedBoxes: [],
+        policeSubTab: 'replenish', // replenish | mixed | warehouses
+
         adminUsers: [],
         adminTokens: [],
+        securityLog: null,
 
         // Izdaja
         dispatchQuery: '',
-        dispatchCart: [], // { uid, sku, name, boxTotal, completeSets, mode, stockId, boxNum, shelf, maxQty, qty, locations }
+        dispatchCart: [],
         dispatchReceiptNo: '',
         dispatchNote: '',
         lastDispatchReceipt: null,
@@ -24,23 +37,31 @@
         // Inventura
         auditWhFilter: 'all',
         auditShelfFilter: 'all',
-        auditStatusFilter: 'all', // all | diff | uncounted
+        auditStatusFilter: 'all',
         auditSearch: '',
         auditNote: '',
-        auditMap: {}, // stockId -> { stockId, sku, name, boxNum, boxTotal, shelf, warehouse, bookCount, countedCount, isCounted }
+        auditMap: {},
 
         // Zaloga
         invQuery: '',
         invWhFilter: 'all',
-        invLowOnly: false,
+        invChipFilter: 'all', // all | low | incomplete
 
         // Premiki
         logsQuery: '',
         logsType: 'all',
+
+        // Modal tracking
+        modalOpen: false,
+        activeDetailSku: null,
     };
+
+    document.documentElement.setAttribute('data-theme', state.theme);
 
     const appRoot = document.getElementById('appRoot');
     const toastHost = document.getElementById('toastHost');
+    const modalHost = document.getElementById('modalHost');
+    let pollTimer = null;
 
     function esc(v) {
         return String(v ?? '')
@@ -57,8 +78,11 @@
             const d = new Date(iso);
             if (isNaN(d.getTime())) return String(iso).slice(0, 16);
             return d.toLocaleString('sl-SI', {
-                day: '2-digit', month: '2-digit', year: 'numeric',
-                hour: '2-digit', minute: '2-digit',
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
             });
         } catch {
             return String(iso).slice(0, 16);
@@ -75,23 +99,17 @@
 
     async function api(action, opts = {}) {
         const method = (opts.method || 'GET').toUpperCase();
-        const headers = { 'Accept': 'application/json' };
+        const headers = { Accept: 'application/json' };
         let url = `api.php?action=${encodeURIComponent(action)}`;
         if (opts.params) {
             for (const [k, v] of Object.entries(opts.params)) {
                 url += `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`;
             }
         }
-        const fetchOpts = {
-            method,
-            credentials: 'same-origin',
-            headers,
-        };
+        const fetchOpts = { method, credentials: 'same-origin', headers };
         if (method !== 'GET') {
             headers['Content-Type'] = 'application/json';
-            if (state.csrfToken) {
-                headers['X-CSRF-Token'] = state.csrfToken;
-            }
+            if (state.csrfToken) headers['X-CSRF-Token'] = state.csrfToken;
             fetchOpts.body = JSON.stringify(opts.body || {});
         }
         const res = await fetch(url, fetchOpts);
@@ -104,6 +122,7 @@
         if (res.status === 401 && state.user && action !== 'login') {
             state.user = null;
             state.csrfToken = '';
+            closeModal();
             render();
             throw new Error(data.error || 'Seja je potekla. Ponovno se prijavi.');
         }
@@ -111,6 +130,14 @@
             throw new Error(data.error || `Napaka ${res.status}`);
         }
         return data;
+    }
+
+    function toggleTheme() {
+        state.theme = state.theme === 'dark' ? 'light' : 'dark';
+        localStorage.setItem(THEME_KEY, state.theme);
+        document.documentElement.setAttribute('data-theme', state.theme);
+        const btn = document.getElementById('btnThemeToggle');
+        if (btn) btn.textContent = state.theme === 'dark' ? '☀️ Svetla tema' : '🌙 Temna tema';
     }
 
     function warehouseLabel(id) {
@@ -122,11 +149,91 @@
         return id || 'Skladišče';
     }
 
+    function collectLocationsForItem(it) {
+        const out = [];
+        for (const b of it.breakdown || []) {
+            for (const l of b.locations || []) {
+                out.push({
+                    stockId: l.stockId || `${it.sku}_b${b.boxNum}_${l.name}`,
+                    boxNum: b.boxNum,
+                    shelf: l.name,
+                    warehouse: l.warehouse,
+                    count: l.count,
+                    isPrimary: !!l.isPrimary,
+                });
+            }
+        }
+        return out;
+    }
+
+    function findItemByCodeOrQuery(rawCode) {
+        const code = String(rawCode || '').trim();
+        if (!code) return null;
+        const lower = code.toLowerCase();
+        const exactSku = state.items.find((i) => i.sku.toLowerCase() === lower);
+        if (exactSku) return { item: exactSku, matchedBarcode: null };
+        for (const it of state.items) {
+            const bc = (it.barcodes || []).find((b) => String(b.barcode).toLowerCase() === lower);
+            if (bc) return { item: it, matchedBarcode: bc };
+        }
+        return null;
+    }
+
+    function itemMatchesQuery(it, qLower) {
+        if (!qLower) return true;
+        if (it.sku.toLowerCase().includes(qLower)) return true;
+        if (it.name.toLowerCase().includes(qLower)) return true;
+        if ((it.primaryShelf || '').toLowerCase().includes(qLower)) return true;
+        if ((it.category || '').toLowerCase().includes(qLower)) return true;
+        return (it.barcodes || []).some((b) => String(b.barcode).toLowerCase().includes(qLower));
+    }
+
+    // --- AUDIT DRAFT PERSISTENCE ---
+    function loadAuditDraft() {
+        try {
+            const raw = localStorage.getItem(AUDIT_DRAFT_KEY);
+            if (!raw) return null;
+            return JSON.parse(raw);
+        } catch {
+            return null;
+        }
+    }
+
+    function saveAuditDraft() {
+        try {
+            const counted = {};
+            for (const [k, v] of Object.entries(state.auditMap)) {
+                if (v.isCounted) counted[k] = v.countedCount;
+            }
+            if (Object.keys(counted).length === 0 && !state.auditNote.trim()) {
+                localStorage.removeItem(AUDIT_DRAFT_KEY);
+                return;
+            }
+            localStorage.setItem(AUDIT_DRAFT_KEY, JSON.stringify({
+                note: state.auditNote,
+                counted,
+                savedAt: new Date().toISOString(),
+            }));
+        } catch {
+            // Storage quota ignored
+        }
+    }
+
+    function clearAuditDraft() {
+        localStorage.removeItem(AUDIT_DRAFT_KEY);
+    }
+
     function buildAuditRowsFromInventory() {
+        const draft = Object.keys(state.auditMap).length === 0 ? loadAuditDraft() : null;
+        if (draft && typeof draft.note === 'string' && !state.auditNote) {
+            state.auditNote = draft.note;
+        }
+        const draftCounts = (draft && draft.counted) || {};
+
         const nextMap = {};
         for (const item of state.items) {
-            for (const b of (item.breakdown || [])) {
-                for (const loc of (b.locations || [])) {
+            for (const b of item.breakdown || []) {
+                for (const loc of b.locations || []) {
                     const key = loc.stockId || `${item.sku}_b${b.boxNum}_${loc.name}`;
                     const prev = state.auditMap[key];
                     if (prev && prev.isCounted) {
@@ -134,7 +241,22 @@
                             ...prev,
                             name: item.name,
                             boxTotal: item.boxTotal,
+                            barcodes: item.barcodes || [],
                             bookCount: loc.count,
+                        };
+                    } else if (draftCounts[key] !== undefined) {
+                        nextMap[key] = {
+                            stockId: key,
+                            sku: item.sku,
+                            name: item.name,
+                            boxNum: b.boxNum,
+                            boxTotal: item.boxTotal,
+                            barcodes: item.barcodes || [],
+                            shelf: loc.name,
+                            warehouse: loc.warehouse,
+                            bookCount: loc.count,
+                            countedCount: Math.max(0, Number(draftCounts[key]) || 0),
+                            isCounted: true,
                         };
                     } else {
                         nextMap[key] = {
@@ -143,6 +265,7 @@
                             name: item.name,
                             boxNum: b.boxNum,
                             boxTotal: item.boxTotal,
+                            barcodes: item.barcodes || [],
                             shelf: loc.name,
                             warehouse: loc.warehouse,
                             bookCount: loc.count,
@@ -156,12 +279,183 @@
         state.auditMap = nextMap;
     }
 
+    // --- CUSTOM MODAL FRAMEWORK (ZERO prompt/alert/confirm) ---
+    function closeModal() {
+        state.modalOpen = false;
+        state.activeDetailSku = null;
+        if (modalHost) modalHost.innerHTML = '';
+        document.removeEventListener('keydown', onModalEsc);
+    }
+
+    function onModalEsc(e) {
+        if (e.key === 'Escape' && state.modalOpen) {
+            closeModal();
+        }
+    }
+
+    function openModal({ title, subtitle = '', bodyHtml, footHtml = '', small = false, onMount = null }) {
+        if (!modalHost) return;
+        closeModal();
+        state.modalOpen = true;
+        modalHost.innerHTML = `
+            <div class="modal-backdrop" id="customModalBackdrop">
+                <div class="modal-dialog ${small ? 'modal-sm' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+                    <div class="modal-head">
+                        <div>
+                            <h3 class="card-title" style="margin:0">${esc(title)}</h3>
+                            ${subtitle ? `<p class="muted" style="margin:2px 0 0">${esc(subtitle)}</p>` : ''}
+                        </div>
+                        <button type="button" class="btn btn-sm" id="btnCloseCustomModal" aria-label="Zapri">✕</button>
+                    </div>
+                    <div class="modal-body" id="customModalBody">${bodyHtml}</div>
+                    ${footHtml ? `<div class="modal-foot" id="customModalFoot">${footHtml}</div>` : ''}
+                </div>
+            </div>
+        `;
+        document.addEventListener('keydown', onModalEsc);
+        document.getElementById('btnCloseCustomModal')?.addEventListener('click', closeModal);
+        document.getElementById('customModalBackdrop')?.addEventListener('click', (e) => {
+            if (e.target && e.target.id === 'customModalBackdrop') closeModal();
+        });
+        if (typeof onMount === 'function') onMount(modalHost);
+    }
+
+    function openConfirmModal({ title, message, confirmLabel = 'Potrdi', danger = false, onConfirm }) {
+        openModal({
+            title,
+            small: true,
+            bodyHtml: `<p style="margin:0">${esc(message)}</p>`,
+            footHtml: `
+                <button type="button" class="btn" id="btnConfirmCancel">Prekliči</button>
+                <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="btnConfirmOk">${esc(confirmLabel)}</button>
+            `,
+            onMount: () => {
+                document.getElementById('btnConfirmCancel')?.addEventListener('click', closeModal);
+                document.getElementById('btnConfirmOk')?.addEventListener('click', async () => {
+                    const btn = document.getElementById('btnConfirmOk');
+                    if (btn) btn.disabled = true;
+                    try {
+                        await onConfirm();
+                        closeModal();
+                    } catch (err) {
+                        if (btn) btn.disabled = false;
+                        showToast(err.message || 'Napaka.', 'err');
+                    }
+                });
+            },
+        });
+    }
+
+    function openCameraScanner({ title, continuous = false, onDetected, onSwitchToReceipt = null }) {
+        if (!window.SkladisceBarcodeScanner) {
+            showToast('Skener ni na voljo.', 'err');
+            return;
+        }
+        window.SkladisceBarcodeScanner.open({ title, continuous, onDetected, onSwitchToReceipt });
+    }
+
+    function openReceiptScannerForDispatch() {
+        if (!window.SkladisceReceiptScanner) {
+            showToast('Skener računov ni na voljo.', 'err');
+            return;
+        }
+        window.SkladisceReceiptScanner.open({
+            items: state.items,
+            onSwitchToBarcode: () => openUniversalCameraScanner('barcode'),
+            onConfirmDispatch: ({ receiptNo, items }) => {
+                state.activeTab = 'izdaja';
+                document.querySelectorAll('.tab-btn[data-tab]').forEach((b) => {
+                    b.classList.toggle('active', b.dataset.tab === 'izdaja');
+                });
+                if (receiptNo && !state.dispatchReceiptNo.trim()) {
+                    state.dispatchReceiptNo = receiptNo;
+                }
+                let addedQty = 0;
+                const skipped = [];
+                for (const line of items) {
+                    const it = state.items.find((i) => i.sku === line.sku);
+                    if (!it || it.completeSets <= 0) {
+                        skipped.push(`${line.sku} (ni zaloge)`);
+                        continue;
+                    }
+                    const uid = `${it.sku}__SET`;
+                    const maxQty = it.completeSets;
+                    const want = Math.max(1, line.qty || 1);
+                    const existing = state.dispatchCart.find((c) => c.uid === uid);
+                    if (existing) {
+                        const nextQ = Math.min(maxQty, existing.qty + want);
+                        addedQty += Math.max(0, nextQ - existing.qty);
+                        existing.qty = nextQ;
+                    } else {
+                        const qty = Math.min(maxQty, want);
+                        state.dispatchCart.push({
+                            uid,
+                            sku: it.sku,
+                            name: it.name,
+                            boxTotal: it.boxTotal,
+                            mode: 'complete_set',
+                            stockId: null,
+                            boxNum: 1,
+                            shelf: it.primaryShelf,
+                            maxQty,
+                            qty,
+                        });
+                        addedQty += qty;
+                    }
+                }
+                renderTabContent();
+                if (addedQty > 0) {
+                    showToast(`Iz računa dodano v izdajo: ${addedQty} kos.`);
+                }
+                if (skipped.length > 0) {
+                    showToast(`Brez zaloge: ${skipped.join(', ')}`, 'err');
+                }
+            },
+        });
+    }
+
+    function openUniversalCameraScanner(initialMode = 'barcode') {
+        if (initialMode === 'receipt') {
+            openReceiptScannerForDispatch();
+            return;
+        }
+        const isDispatch = state.activeTab === 'izdaja';
+        openCameraScanner({
+            title: isDispatch ? 'Skeniraj črtno kodo za izdajo' : 'Skeniraj črtno kodo',
+            continuous: isDispatch,
+            onSwitchToReceipt: openReceiptScannerForDispatch,
+            onDetected: (code) => {
+                const hit = findItemByCodeOrQuery(code);
+                if (isDispatch) {
+                    if (hit) addToDispatchCart(hit.item.sku, 'complete_set');
+                    else {
+                        showToast(`Neznana koda: ${code}`, 'err');
+                        openPairUnknownBarcodeModal(code);
+                    }
+                    return;
+                }
+                if (hit) {
+                    openArticleDetailModal(hit.item.sku);
+                } else {
+                    openPairUnknownBarcodeModal(code);
+                }
+            },
+        });
+    }
+
+    // --- DATA LOADERS ---
     async function loadInventory() {
         const data = await api('inventory');
         state.items = data.items || [];
         state.warehouses = data.warehouses || [];
         if (data.syncMeta) state.syncMeta = data.syncMeta;
+        state.syncDirtyNotice = false;
         buildAuditRowsFromInventory();
+    }
+
+    async function loadDashboard() {
+        state.dashboard = await api('dashboard');
+        if (state.dashboard.syncMeta) state.syncMeta = state.dashboard.syncMeta;
     }
 
     async function loadLogs() {
@@ -169,18 +463,66 @@
             params: {
                 q: state.logsQuery,
                 type: state.logsType,
-                limit: 200,
+                limit: 250,
             },
         });
         state.logs = data.logs || [];
         if (data.syncMeta) state.syncMeta = data.syncMeta;
     }
 
+    async function loadPoliceData() {
+        const [rep, mb] = await Promise.all([api('replenishments'), api('mixed_boxes')]);
+        state.replenishments = rep.items || [];
+        state.mixedBoxes = mb.items || [];
+    }
+
+    async function loadBarcodes() {
+        const res = await api('barcodes');
+        state.barcodes = res.items || [];
+    }
+
     async function loadAdminUsers() {
         if (!state.user || state.user.role !== 'admin') return;
-        const data = await api('admin_users');
-        state.adminUsers = data.users || [];
-        state.adminTokens = data.tokens || [];
+        const [uRes, secRes] = await Promise.all([api('admin_users'), api('admin_security_log')]);
+        state.adminUsers = uRes.users || [];
+        state.adminTokens = uRes.tokens || [];
+        state.securityLog = secRes;
+    }
+
+    async function refreshActiveData() {
+        await loadInventory();
+        if (state.activeTab === 'pregled') await loadDashboard();
+        else if (state.activeTab === 'police') await loadPoliceData();
+        else if (state.activeTab === 'premiki') await loadLogs();
+        else if (state.activeTab === 'uporabniki') await loadAdminUsers();
+    }
+
+    function startBackgroundPolling() {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = setInterval(async () => {
+            if (!state.user || document.hidden || state.modalOpen) return;
+            try {
+                const st = await api('sync_status');
+                const prevVer = state.syncMeta ? Number(state.syncMeta.dbVersion) : 0;
+                const newVer = Number(st.dbVersion || 0);
+                if (prevVer > 0 && newVer > prevVer) {
+                    const hasDirtyAudit = Object.values(state.auditMap).some((r) => r.isCounted);
+                    if (state.activeTab === 'inventura' && hasDirtyAudit) {
+                        state.syncDirtyNotice = true;
+                        updateTopBarMeta();
+                    } else {
+                        state.syncMeta = st;
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        if (state.activeTab !== 'inventura' || !hasDirtyAudit) {
+                            renderTabContent();
+                        }
+                    }
+                }
+            } catch {
+                // Silent poll failure ignored offline
+            }
+        }, 20000);
     }
 
     async function bootstrap() {
@@ -195,7 +537,8 @@
                     state.user = me.user;
                     state.csrfToken = me.csrfToken || '';
                     state.syncMeta = me.syncMeta || null;
-                    await loadInventory();
+                    await Promise.all([loadInventory(), loadDashboard()]);
+                    startBackgroundPolling();
                 } catch {
                     state.user = null;
                 }
@@ -208,7 +551,20 @@
         }
     }
 
-    // --- RENDER: SETUP & LOGIN ---
+    function updateTopBarMeta() {
+        const el = document.getElementById('syncMetaPill');
+        if (!el) return;
+        const meta = state.syncMeta;
+        if (state.syncDirtyNotice) {
+            el.className = 'pill warn';
+            el.textContent = `Nova verzija v${meta?.dbVersion || '?'} – osveži`;
+            return;
+        }
+        el.className = 'pill ok';
+        el.innerHTML = `<span class="live-dot"></span> ${meta ? `Strežnik v${esc(meta.dbVersion)} · ${esc(meta.hashHex)}` : 'Povezan'}`;
+    }
+
+    // --- SETUP & LOGIN ---
     function renderSetupView() {
         appRoot.innerHTML = `
             <div class="auth-wrap">
@@ -220,53 +576,52 @@
                             <p class="auth-sub">Strežnik še nima uporabnikov. Ustvari glavni skrbniški račun.</p>
                         </div>
                     </div>
-                    <div id="authErr"></div>
+                    <div id="setupErr" class="error-box" hidden></div>
                     <div class="field">
-                        <label for="suUser">Uporabniško ime skrbnika</label>
-                        <input id="suUser" type="text" required minlength="3" maxlength="32" autocomplete="username" placeholder="npr. admin">
+                        <label for="setupUser">Uporabniško ime</label>
+                        <input id="setupUser" type="text" value="admin" required minlength="3" maxlength="32">
                     </div>
                     <div class="field">
-                        <label for="suDisplay">Ime in priimek (opcijsko)</label>
-                        <input id="suDisplay" type="text" maxlength="100" placeholder="Vodja skladišča">
+                        <label for="setupDisplay">Ime in priimek</label>
+                        <input id="setupDisplay" type="text" value="Skrbnik skladišča" required>
                     </div>
                     <div class="field">
-                        <label for="suPass">Geslo (vsaj 8 znakov)</label>
-                        <input id="suPass" type="password" required minlength="8" autocomplete="new-password">
+                        <label for="setupPass">Geslo (najmanj 8 znakov)</label>
+                        <input id="setupPass" type="password" required minlength="8" autocomplete="new-password">
                     </div>
                     <div class="field">
-                        <label for="suPass2">Ponovi geslo</label>
-                        <input id="suPass2" type="password" required minlength="8" autocomplete="new-password">
+                        <label for="setupPass2">Ponovi geslo</label>
+                        <input id="setupPass2" type="password" required minlength="8" autocomplete="new-password">
                     </div>
                     <button class="btn btn-primary" style="width:100%;" type="submit">Ustvari skrbnika in vstopi</button>
                 </form>
             </div>
         `;
-        const form = document.getElementById('setupForm');
-        form.addEventListener('submit', async (e) => {
+        document.getElementById('setupForm').addEventListener('submit', async (e) => {
             e.preventDefault();
-            const errBox = document.getElementById('authErr');
-            const username = document.getElementById('suUser').value.trim();
-            const displayName = document.getElementById('suDisplay').value.trim();
-            const password = document.getElementById('suPass').value;
-            const pass2 = document.getElementById('suPass2').value;
+            const errEl = document.getElementById('setupErr');
+            errEl.hidden = true;
+            const username = document.getElementById('setupUser').value.trim();
+            const displayName = document.getElementById('setupDisplay').value.trim();
+            const password = document.getElementById('setupPass').value;
+            const pass2 = document.getElementById('setupPass2').value;
             if (password !== pass2) {
-                errBox.innerHTML = `<div class="error-box">Gesli se ne ujemata.</div>`;
+                errEl.textContent = 'Gesli se ne ujemata.';
+                errEl.hidden = false;
                 return;
             }
             try {
-                const res = await api('setup', {
-                    method: 'POST',
-                    body: { username, displayName, password },
-                });
+                const res = await api('setup', { method: 'POST', body: { username, displayName, password } });
                 state.needsSetup = false;
                 state.user = res.user;
                 state.csrfToken = res.csrfToken || '';
-                state.syncMeta = res.syncMeta || null;
-                await loadInventory();
+                await Promise.all([loadInventory(), loadDashboard()]);
+                startBackgroundPolling();
                 showToast('Skrbniški račun ustvarjen.');
                 render();
             } catch (err) {
-                errBox.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+                errEl.textContent = err.message;
+                errEl.hidden = false;
             }
         });
     }
@@ -278,155 +633,441 @@
                     <div class="auth-head">
                         <div class="brand-badge">S</div>
                         <div>
-                            <h1>Skladišče – Spletna prijava</h1>
-                            <p class="auth-sub">Zaščiten dostop za izdajo blaga in inventuro</p>
+                            <h1>Skladišče Portal</h1>
+                            <p class="auth-sub">Prijava za spletno izdajo, inventuro in upravljanje zalog</p>
                         </div>
                     </div>
-                    <div id="authErr"></div>
+                    <div id="loginErr" class="error-box" hidden></div>
                     <div class="field">
-                        <label for="liUser">Uporabniško ime</label>
-                        <input id="liUser" type="text" required autocomplete="username" autofocus>
+                        <label for="loginUser">Uporabniško ime</label>
+                        <input id="loginUser" type="text" required autocomplete="username">
                     </div>
                     <div class="field">
-                        <label for="liPass">Geslo</label>
-                        <input id="liPass" type="password" required autocomplete="current-password">
+                        <label for="loginPass">Geslo</label>
+                        <input id="loginPass" type="password" required autocomplete="current-password">
                     </div>
                     <button class="btn btn-primary" style="width:100%;" type="submit">Prijava</button>
+                    <p class="muted" style="margin:14px 0 0;text-align:center;">
+                        Za dostop se obrni na administratorja skladišča.
+                    </p>
                 </form>
             </div>
         `;
         document.getElementById('loginForm').addEventListener('submit', async (e) => {
             e.preventDefault();
-            const errBox = document.getElementById('authErr');
-            const username = document.getElementById('liUser').value.trim();
-            const password = document.getElementById('liPass').value;
+            const errEl = document.getElementById('loginErr');
+            errEl.hidden = true;
+            const username = document.getElementById('loginUser').value.trim();
+            const password = document.getElementById('loginPass').value;
             try {
-                const res = await api('login', {
-                    method: 'POST',
-                    body: { username, password, mode: 'session' },
-                });
+                const res = await api('login', { method: 'POST', body: { username, password, mode: 'session' } });
                 state.user = res.user;
                 state.csrfToken = res.csrfToken || '';
                 state.syncMeta = res.syncMeta || null;
-                await loadInventory();
-                showToast(`Dobrodošel, ${res.user.displayName}!`);
+                await Promise.all([loadInventory(), loadDashboard()]);
+                startBackgroundPolling();
+                showToast(`Dobrodošel, ${state.user.displayName}!`);
                 render();
             } catch (err) {
-                errBox.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+                errEl.textContent = err.message;
+                errEl.hidden = false;
             }
         });
     }
 
-    // --- RENDER: TAB 1 - IZDAJA ---
-    function collectLocationsForItem(item) {
-        const locs = [];
-        for (const b of (item.breakdown || [])) {
-            for (const l of (b.locations || [])) {
-                if (l.count > 0) {
-                    locs.push({
-                        stockId: l.stockId,
-                        boxNum: b.boxNum,
-                        shelf: l.name,
-                        warehouse: l.warehouse,
-                        count: l.count,
-                    });
-                }
-            }
-        }
-        return locs;
-    }
-
-    function addToDispatchCart(sku, mode = 'complete_set', locObj = null) {
-        const item = state.items.find((i) => i.sku === sku);
-        if (!item) {
-            showToast(`Artikla ${sku} ni v bazi.`, 'err');
-            return;
-        }
-        const locs = collectLocationsForItem(item);
-        if (mode === 'complete_set') {
-            if (item.completeSets <= 0) {
-                showToast(`Artikel ${item.name} nima popolnih kompletov na zalogi.`, 'err');
-                return;
-            }
-            const uid = `${sku}__complete`;
-            const existing = state.dispatchCart.find((c) => c.uid === uid);
-            if (existing) {
-                if (existing.qty < item.completeSets) {
-                    existing.qty += 1;
-                } else {
-                    showToast(`Dosežena največja zaloga kompletov (${item.completeSets}).`, 'err');
-                    return;
-                }
-            } else {
-                state.dispatchCart.push({
-                    uid,
-                    sku: item.sku,
-                    name: item.name,
-                    boxTotal: item.boxTotal,
-                    mode: 'complete_set',
-                    stockId: '',
-                    boxNum: 1,
-                    shelf: 'Celoten komplet',
-                    maxQty: item.completeSets,
-                    qty: 1,
-                    locations: locs,
-                });
-            }
-        } else if (locObj) {
-            const uid = `${sku}__loc__${locObj.stockId}`;
-            const existing = state.dispatchCart.find((c) => c.uid === uid);
-            if (existing) {
-                if (existing.qty < locObj.count) {
-                    existing.qty += 1;
-                } else {
-                    showToast(`Dosežena zaloga na lokaciji (${locObj.count}).`, 'err');
-                    return;
-                }
-            } else {
-                state.dispatchCart.push({
-                    uid,
-                    sku: item.sku,
-                    name: item.name,
-                    boxTotal: item.boxTotal,
-                    mode: 'location',
-                    stockId: locObj.stockId,
-                    boxNum: locObj.boxNum,
-                    shelf: locObj.shelf,
-                    maxQty: locObj.count,
-                    qty: 1,
-                    locations: locs,
-                });
-            }
-        }
+    // --- TAB 1: PREGLED (DASHBOARD) ---
+    async function seedDemoAndReload() {
+        const res = await api('admin_seed_demo', { method: 'POST', body: {} });
+        await Promise.all([loadInventory(), loadDashboard()]);
+        updateTopBarMeta();
+        showToast(`Naloženih ${res.seededArticles} vzorčnih artiklov in ${res.seededBarcodes} črtnih kod.`);
         renderTabContent();
     }
 
-    function renderIzdajaTab(container) {
-        const q = state.dispatchQuery.trim().toLowerCase();
-        const filtered = state.items.filter((it) => {
-            if (!q) return true;
-            return it.sku.toLowerCase().includes(q)
-                || it.name.toLowerCase().includes(q)
-                || (it.primaryShelf || '').toLowerCase().includes(q);
-        }).slice(0, 60);
+    function renderPregledTab(container) {
+        const d = state.dashboard;
+        const k = (d && d.kpis) || {
+            articlesCount: state.items.length,
+            completeSetsTotal: state.items.reduce((a, i) => a + (i.completeSets || 0), 0),
+            lowStockCount: state.items.filter((i) => i.isLowStock).length,
+            incompleteCount: state.items.filter((i) => i.hasIncomplete).length,
+            scatteredCount: 0,
+            barcodesCount: 0,
+            pendingReplenishCount: 0,
+            mixedBoxesCount: 0,
+        };
+        const isAdmin = state.user?.role === 'admin';
+        const emptyOnboarding = k.articlesCount === 0 ? `
+            <div class="empty-hero">
+                <h2 style="margin:0 0 6px;">Skladišče je še prazno</h2>
+                <p class="muted" style="margin:0 0 14px;">Sinhroniziraj zalogo iz Android aplikacije ali začni neposredno v spletnem portalu.</p>
+                <div class="row-gap" style="justify-content:center;">
+                    <button type="button" class="btn btn-primary" id="btnDashAddArticle">+ Dodaj prvi artikel</button>
+                    ${isAdmin ? '<button type="button" class="btn btn-success" id="btnDashSeedDemo">Naloži vzorčne podatke (Demo)</button>' : ''}
+                </div>
+            </div>
+        ` : '';
 
-        const cartRowsHtml = state.dispatchCart.length === 0
-            ? `<p class="muted">Košarica izdaje je prazna. Dodaj artikel iz seznama ali skeniraj šifro z čitalcem.</p>`
-            : state.dispatchCart.map((c, idx) => `
-                <div class="cart-item" data-cart-idx="${idx}">
-                    <div class="row-gap" style="justify-content:space-between; margin-bottom:6px;">
-                        <div>
-                            <span class="sku-code">${esc(c.sku)}</span>
-                            <strong>${esc(c.name)}</strong>
-                        </div>
-                        <button type="button" class="btn btn-danger btn-sm" data-act="cart-remove" data-idx="${idx}">Odstrani</button>
+        container.innerHTML = `
+            ${emptyOnboarding}
+            <div class="kpi-grid">
+                <div class="kpi-tile clickable" data-jump="zaloga-all">
+                    <div class="kpi-val">${k.articlesCount}</div>
+                    <div class="kpi-lbl">Artikli v katalogu</div>
+                </div>
+                <div class="kpi-tile clickable" data-jump="izdaja">
+                    <div class="kpi-val" style="color:var(--success)">${k.completeSetsTotal}</div>
+                    <div class="kpi-lbl">Popolni kompleti za izdajo</div>
+                </div>
+                <div class="kpi-tile clickable" data-jump="zaloga-low">
+                    <div class="kpi-val" style="color:var(--danger)">${k.lowStockCount}</div>
+                    <div class="kpi-lbl">Nizka zaloga</div>
+                </div>
+                <div class="kpi-tile clickable" data-jump="zaloga-incomplete">
+                    <div class="kpi-val" style="color:var(--warning)">${k.incompleteCount}</div>
+                    <div class="kpi-lbl">Nepopolni kompleti</div>
+                </div>
+                <div class="kpi-tile clickable" data-jump="barcodes">
+                    <div class="kpi-val" style="color:var(--primary)">${k.barcodesCount}</div>
+                    <div class="kpi-lbl">Povezane črtne kode</div>
+                </div>
+                <div class="kpi-tile clickable" data-jump="police">
+                    <div class="kpi-val">${k.pendingReplenishCount}</div>
+                    <div class="kpi-lbl">Dopolnitve polic (${k.mixedBoxesCount} mešanih)</div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-head">
+                    <h2 class="card-title">Hitre akcije</h2>
+                    <button type="button" class="btn btn-sm" id="btnDashReload">Osveži pregled</button>
+                </div>
+                <div class="row-gap">
+                    <button type="button" class="btn btn-primary" data-jump="izdaja">📦 Nova izdaja blaga</button>
+                    <button type="button" class="btn" id="btnDashScanLookup">📷 Skeniraj črtno kodo</button>
+                    <button type="button" class="btn" id="btnDashScanReceipt">🧾 Skeniraj račun</button>
+                    <button type="button" class="btn" data-jump="inventura">📋 Nadaljuj inventuro</button>
+                    <button type="button" class="btn" id="btnDashNewArt">+ Nov artikel</button>
+                    <button type="button" class="btn" id="btnDashBarcodes">🔗 Poveži črtne kode</button>
+                </div>
+            </div>
+
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">Pozor: Nepopolni in nizke zaloge</h2>
                     </div>
+                    ${(!(d?.incompleteItems?.length) && !(d?.lowStockItems?.length))
+                        ? '<p class="muted">Vse zaloge so kompletne in nad minimalno količino.</p>'
+                        : `
+                            <div class="table-wrap">
+                                <table>
+                                    <thead><tr><th>SKU / Artikel</th><th>Status</th><th>Akcija</th></tr></thead>
+                                    <tbody>
+                                        ${(d?.incompleteItems || []).slice(0, 6).map((it) => `
+                                            <tr>
+                                                <td><span class="sku-code">${esc(it.sku)}</span><br>${esc(it.name)}</td>
+                                                <td><span class="pill warn">Nepopoln (${it.completeSets} polnih)</span></td>
+                                                <td><button type="button" class="btn btn-sm" data-open-sku="${esc(it.sku)}">Odpri</button></td>
+                                            </tr>
+                                        `).join('')}
+                                        ${(d?.lowStockItems || []).slice(0, 6).map((it) => `
+                                            <tr>
+                                                <td><span class="sku-code">${esc(it.sku)}</span><br>${esc(it.name)}</td>
+                                                <td><span class="pill danger">Nizka (${it.completeSets}/${it.minQuantity})</span></td>
+                                                <td><button type="button" class="btn btn-sm" data-req-rep="${esc(it.sku)}">Dopolni</button></td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                </div>
+
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">Razpršeni artikli na več policah (${d?.scatteredItems?.length || 0})</h2>
+                    </div>
+                    ${!(d?.scatteredItems?.length)
+                        ? '<p class="muted">Noben artikel ni razpršen po več lokacijah.</p>'
+                        : `
+                            <div class="table-wrap">
+                                <table>
+                                    <thead><tr><th>SKU / Artikel</th><th>Police</th><th>Akcija</th></tr></thead>
+                                    <tbody>
+                                        ${d.scatteredItems.slice(0, 8).map((s) => `
+                                            <tr>
+                                                <td><span class="sku-code">${esc(s.sku)}</span><br>${esc(s.name)}</td>
+                                                <td class="muted">${s.distinctShelves.map(esc).join(', ')}</td>
+                                                <td><button type="button" class="btn btn-sm" data-open-sku="${esc(s.sku)}">Združi</button></td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                </div>
+            </div>
+
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">Zadnji premiki v skladišču</h2>
+                        <button type="button" class="btn btn-sm" data-jump="premiki">Vsi premiki →</button>
+                    </div>
+                    ${!(d?.recentLogs?.length)
+                        ? '<p class="muted">Še ni zabeleženih premikov.</p>'
+                        : `
+                            <div class="table-wrap">
+                                <table>
+                                    <thead><tr><th>Čas</th><th>Artikel</th><th>Količina</th><th>Uporabnik</th></tr></thead>
+                                    <tbody>
+                                        ${d.recentLogs.slice(0, 8).map((l) => {
+                                            const sign = l.changeAmount > 0 ? `+${l.changeAmount}` : String(l.changeAmount);
+                                            const cls = l.changeType === 'out' ? 'danger' : (l.changeType === 'adjust' ? 'warn' : 'ok');
+                                            return `
+                                                <tr>
+                                                    <td class="muted">${esc(fmtDateTime(l.timestamp))}</td>
+                                                    <td><span class="sku-code">${esc(l.sku)}</span> ${esc(l.itemName)}</td>
+                                                    <td><span class="pill ${cls}">${esc(sign)} → ${l.resultingQty}</span></td>
+                                                    <td class="muted">${esc(l.userName || l.deviceId || '—')}</td>
+                                                </tr>
+                                            `;
+                                        }).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                </div>
+
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">Povezane mobilne naprave</h2>
+                    </div>
+                    ${!(d?.recentDevices?.length)
+                        ? '<p class="muted">Nobena naprava Android se še ni povezala s tem strežnikom.</p>'
+                        : `
+                            <div class="table-wrap">
+                                <table>
+                                    <thead><tr><th>Naprava</th><th>Uporabnik</th><th>Zadnji stik</th></tr></thead>
+                                    <tbody>
+                                        ${d.recentDevices.map((dev) => `
+                                            <tr>
+                                                <td><strong>${esc(dev.deviceName || dev.deviceId || 'Android')}</strong></td>
+                                                <td class="muted">${esc(dev.displayName || dev.username)}</td>
+                                                <td class="muted">${esc(fmtDateTime(dev.lastUsedAt))}</td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                </div>
+            </div>
+        `;
+
+        container.querySelectorAll('[data-jump]').forEach((el) => {
+            el.addEventListener('click', () => {
+                const target = el.dataset.jump;
+                if (target === 'zaloga-all') { state.invChipFilter = 'all'; state.invWhFilter = 'all'; switchTab('zaloga'); }
+                else if (target === 'zaloga-low') { state.invChipFilter = 'low'; state.invWhFilter = 'all'; switchTab('zaloga'); }
+                else if (target === 'zaloga-incomplete') { state.invChipFilter = 'incomplete'; state.invWhFilter = 'all'; switchTab('zaloga'); }
+                else if (target === 'barcodes') { openBarcodeManagerModal(); }
+                else switchTab(target);
+            });
+        });
+
+        container.querySelectorAll('[data-open-sku]').forEach((btn) => {
+            btn.addEventListener('click', () => openArticleDetailModal(btn.dataset.openSku));
+        });
+
+        container.querySelectorAll('[data-req-rep]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                try {
+                    await api('replenishment_add', { method: 'POST', body: { sku: btn.dataset.reqRep, neededQty: 1 } });
+                    showToast(`Artikel ${btn.dataset.reqRep} dodan na seznam za dopolnitev.`);
+                } catch (err) {
+                    showToast(err.message, 'err');
+                }
+            });
+        });
+
+        document.getElementById('btnDashReload')?.addEventListener('click', async () => {
+            await Promise.all([loadInventory(), loadDashboard()]);
+            updateTopBarMeta();
+            renderTabContent();
+            showToast('Pregled osvežen.');
+        });
+        document.getElementById('btnDashNewArt')?.addEventListener('click', () => openArticleEditModal(null));
+        document.getElementById('btnDashAddArticle')?.addEventListener('click', () => openArticleEditModal(null));
+        document.getElementById('btnDashBarcodes')?.addEventListener('click', () => openBarcodeManagerModal());
+        document.getElementById('btnDashSeedDemo')?.addEventListener('click', () => {
+            openConfirmModal({
+                title: 'Naloži vzorčne podatke?',
+                message: 'Na strežnik bo dodanih 13 vzorčnih artiklov, privzeta skladišča in 3 črtne kode za testiranje.',
+                confirmLabel: 'Naloži Demo',
+                onConfirm: seedDemoAndReload,
+            });
+        });
+        document.getElementById('btnDashScanLookup')?.addEventListener('click', () => {
+            openCameraScanner({
+                title: 'Skeniraj kodo za vpogled v artikel',
+                continuous: false,
+                onSwitchToReceipt: openReceiptScannerForDispatch,
+                onDetected: (code) => {
+                    const hit = findItemByCodeOrQuery(code);
+                    if (hit) {
+                        openArticleDetailModal(hit.item.sku);
+                    } else {
+                        openPairUnknownBarcodeModal(code);
+                    }
+                },
+            });
+        });
+        document.getElementById('btnDashScanReceipt')?.addEventListener('click', openReceiptScannerForDispatch);
+    }
+
+    // --- TAB 2: IZDAJA BLAGA ---
+    function computePickPlan(it, qty) {
+        const picks = [];
+        for (let b = 1; b <= (it.boxTotal || 1); b++) {
+            const boxObj = (it.breakdown || []).find((x) => x.boxNum === b);
+            const locs = [...((boxObj && boxObj.locations) || [])].sort((a, c) => (c.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0) || c.count - a.count);
+            let rem = qty;
+            for (const l of locs) {
+                if (rem <= 0 || l.count <= 0) continue;
+                const take = Math.min(l.count, rem);
+                rem -= take;
+                picks.push({ boxNum: b, boxTotal: it.boxTotal || 1, shelf: l.name, take });
+            }
+        }
+        return picks;
+    }
+
+    function addToDispatchCart(sku, mode, locObj = null) {
+        const it = state.items.find((i) => i.sku === sku);
+        if (!it) return;
+        const uid = mode === 'complete_set' ? `${sku}__SET` : `${sku}__${locObj.stockId}`;
+        const maxQty = mode === 'complete_set' ? it.completeSets : locObj.count;
+        if (maxQty <= 0) {
+            showToast(`Za "${it.name}" trenutno ni dovolj zaloge na voljo.`, 'err');
+            return;
+        }
+        const existing = state.dispatchCart.find((c) => c.uid === uid);
+        if (existing) {
+            if (existing.qty < maxQty) {
+                existing.qty += 1;
+                showToast(`+1 ${it.name} v košarici (${existing.qty}/${maxQty})`);
+            } else {
+                showToast(`Dosežena največja razpoložljiva zaloga (${maxQty}).`, 'err');
+                return;
+            }
+        } else {
+            state.dispatchCart.push({
+                uid,
+                sku: it.sku,
+                name: it.name,
+                boxTotal: it.boxTotal,
+                mode,
+                stockId: locObj ? locObj.stockId : null,
+                boxNum: locObj ? locObj.boxNum : 1,
+                shelf: locObj ? locObj.shelf : it.primaryShelf,
+                maxQty,
+                qty: 1,
+            });
+            showToast(`Dodano v izdajo: ${it.name}`);
+        }
+        renderDispatchCartOnly();
+    }
+
+    function renderDispatchResultsOnly() {
+        const box = document.getElementById('dispatchResultsBox');
+        if (!box) return;
+        const q = state.dispatchQuery.trim().toLowerCase();
+        const matches = (q
+            ? state.items.filter((it) => itemMatchesQuery(it, q))
+            : state.items
+        ).slice(0, 40);
+
+        if (matches.length === 0) {
+            box.innerHTML = `<p class="muted">Ni najdenih artiklov za "${esc(state.dispatchQuery)}".</p>`;
+            return;
+        }
+
+        box.innerHTML = matches.map((it) => {
+            const locs = collectLocationsForItem(it).filter((l) => l.count > 0);
+            const bcTags = (it.barcodes || []).slice(0, 2).map((b) => `<span class="barcode-pill">${esc(b.barcode)}</span>`).join(' ');
+            const locBtns = it.boxTotal > 1 || locs.length > 1
+                ? `<div class="row-gap" style="margin-top:8px;">
+                    ${locs.map((l) => `
+                        <button type="button" class="btn btn-sm" data-act="add-loc" data-sku="${esc(it.sku)}" data-stock="${esc(l.stockId)}">
+                            + Šk.${l.boxNum}/${it.boxTotal} · ${esc(l.shelf)} (${l.count})
+                        </button>
+                    `).join('')}
+                   </div>`
+                : '';
+            return `
+                <div class="cart-item">
                     <div class="row-gap" style="justify-content:space-between;">
-                        <span class="muted">
-                            ${c.mode === 'complete_set'
-                                ? `Način: Celoten komplet (${c.boxTotal} šk.) · na voljo ${c.maxQty}`
-                                : `Lokacija: Šk. ${c.boxNum}/${c.boxTotal} · ${esc(c.shelf)} · na voljo ${c.maxQty}`}
-                        </span>
+                        <div>
+                            <span class="sku-code">${esc(it.sku)}</span>
+                            <strong>${esc(it.name)}</strong>
+                            ${bcTags}
+                            <div class="muted">
+                                Kompletov na voljo: <strong style="color:${it.completeSets > 0 ? 'var(--success)' : 'var(--danger)'}">${it.completeSets}</strong>
+                                · Glavna polica: ${esc(it.primaryShelf || '—')}
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-primary btn-sm" data-act="add-complete" data-sku="${esc(it.sku)}" ${it.completeSets <= 0 ? 'disabled' : ''}>
+                            + Izdaj komplet
+                        </button>
+                    </div>
+                    ${locBtns}
+                </div>
+            `;
+        }).join('');
+    }
+
+    function renderDispatchCartOnly() {
+        const wrap = document.getElementById('dispatchCartBox');
+        if (!wrap) return;
+        const countBadge = document.getElementById('cartBadgePill');
+        if (countBadge) countBadge.textContent = `${state.dispatchCart.length} poz.`;
+
+        const submitBtn = document.getElementById('btnSubmitDispatch');
+        if (submitBtn) {
+            submitBtn.disabled = state.dispatchCart.length === 0;
+            submitBtn.textContent = `Potrdi in knjiži izdajo (${state.dispatchCart.length})`;
+        }
+        const clearBtn = document.getElementById('btnClearCart');
+        if (clearBtn) clearBtn.style.display = state.dispatchCart.length > 0 ? 'inline-flex' : 'none';
+
+        if (state.dispatchCart.length === 0) {
+            wrap.innerHTML = `<p class="muted">Košarica za izdajo je prazna. Dodaj izdelke z leve strani ali poskeniraj črtno kodo.</p>`;
+            return;
+        }
+
+        wrap.innerHTML = state.dispatchCart.map((c, idx) => {
+            const it = state.items.find((i) => i.sku === c.sku);
+            const planHtml = c.mode === 'complete_set' && it
+                ? `<div class="pick-checklist">
+                    <strong>Navodilo za prevzem s polic:</strong>
+                    ${computePickPlan(it, c.qty).map((p) => `<div>☐ Škatla ${p.boxNum}/${p.boxTotal}: <strong>${esc(p.shelf)}</strong> — vzemi <strong>${p.take} kos</strong></div>`).join('')}
+                   </div>`
+                : `<div class="pick-checklist">☐ Lokacija: <strong>${esc(c.shelf)}</strong> (Škatla ${c.boxNum}/${c.boxTotal}) — vzemi <strong>${c.qty} kos</strong></div>`;
+
+            return `
+                <div class="cart-item">
+                    <div class="row-gap" style="justify-content:space-between;align-items:flex-start;">
+                        <div>
+                            <span class="sku-code">${esc(c.sku)}</span> <strong>${esc(c.name)}</strong>
+                            <div class="muted">${c.mode === 'complete_set' ? `Popoln komplet (${c.boxTotal} šk.)` : `Posamezna lokacija: ${esc(c.shelf)}`} · Maks: ${c.maxQty}</div>
+                        </div>
+                        <button type="button" class="btn btn-danger btn-sm" data-act="cart-remove" data-idx="${idx}">✕</button>
+                    </div>
+                    ${planHtml}
+                    <div class="row-gap" style="margin-top:8px;justify-content:space-between;">
+                        <span class="muted">Količina za izdajo:</span>
                         <div class="qty-ctrl">
                             <button type="button" class="btn btn-sm" data-act="cart-dec" data-idx="${idx}">−</button>
                             <input type="number" min="1" max="${c.maxQty}" value="${c.qty}" data-act="cart-qty" data-idx="${idx}">
@@ -434,171 +1075,157 @@
                         </div>
                     </div>
                 </div>
-            `).join('');
+            `;
+        }).join('');
+    }
 
-        const lastReceiptHtml = state.lastDispatchReceipt ? `
-            <div class="card" style="border-color: rgba(52, 211, 153, 0.45);">
+    function renderIzdajaTab(container) {
+        const receiptHtml = state.lastDispatchReceipt ? `
+            <div class="card" style="border-color:rgba(52,211,153,0.45);">
+                <div class="print-only">
+                    <h1 style="margin:0 0 4px;">IZDAJNICA BLAGA ${state.lastDispatchReceipt.receiptNo ? `#${esc(state.lastDispatchReceipt.receiptNo)}` : ''}</h1>
+                    <div>Datum in ura: ${esc(fmtDateTime(state.lastDispatchReceipt.at))} · Izdal: ${esc(state.lastDispatchReceipt.actor)}</div>
+                </div>
                 <div class="card-head">
                     <div>
-                        <h3 class="card-title">Potrdilo zadnje izdaje</h3>
-                        <div class="muted">${esc(state.lastDispatchReceipt.time)} · Pripravil: ${esc(state.lastDispatchReceipt.user)}${state.lastDispatchReceipt.receiptNo ? ' · Št.: ' + esc(state.lastDispatchReceipt.receiptNo) : ''}</div>
+                        <h3 class="card-title" style="color:var(--success);">Zadnja uspešna izdaja ${state.lastDispatchReceipt.receiptNo ? `#${esc(state.lastDispatchReceipt.receiptNo)}` : ''}</h3>
+                        <p class="muted" style="margin:2px 0 0;">${esc(fmtDateTime(state.lastDispatchReceipt.at))} · ${esc(state.lastDispatchReceipt.actor)}</p>
                     </div>
-                    <button type="button" class="btn btn-sm no-print" id="btnPrintDispatch">Natisni</button>
+                    <button type="button" class="btn btn-sm no-print" id="btnPrintDispatch">Natisni izdajnico</button>
                 </div>
-                <ul style="margin:0; padding-left:18px;">
+                <ul style="margin:8px 0 0;padding-left:18px;">
                     ${state.lastDispatchReceipt.summary.map((s) => `<li>${esc(s)}</li>`).join('')}
                 </ul>
+                <div class="print-only">
+                    <div class="print-signatures">
+                        <div class="print-sign-line">Izdal (skladišče): _____________________</div>
+                        <div class="print-sign-line">Prevzel (stranka / voznik): _____________________</div>
+                    </div>
+                </div>
             </div>
         ` : '';
 
         container.innerHTML = `
+            ${receiptHtml}
             <div class="grid-2">
                 <div class="card no-print">
                     <div class="card-head">
-                        <div>
-                            <h2 class="card-title">Spletna izdaja blaga</h2>
-                            <div class="muted">Išči po šifri (SKU), nazivu ali skeniraj črtno kodo + Enter</div>
+                        <h2 class="card-title">Izbira artiklov za izdajo</h2>
+                        <div class="row-gap">
+                            <button type="button" class="btn btn-primary btn-sm" id="btnDispatchScan">📷 Črtna koda</button>
+                            <button type="button" class="btn btn-sm" id="btnDispatchScanReceipt">🧾 Skeniraj račun</button>
                         </div>
                     </div>
                     <div class="field">
-                        <input id="dispatchSearchInput" type="text" value="${esc(state.dispatchQuery)}" placeholder="Vpiši ali skeniraj SKU (Enter takoj doda v košarico)...">
+                        <input id="dispatchSearchInput" type="text" value="${esc(state.dispatchQuery)}" placeholder="Vpiši šifro (SKU), naziv, polico ali črtno kodo + Enter...">
                     </div>
-                    <div class="table-wrap">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Šifra / Artikel</th>
-                                    <th>Kompleti</th>
-                                    <th>Lokacije škatel</th>
-                                    <th>Dodaj</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${filtered.length === 0
-                                    ? `<tr><td colspan="4" class="muted">Ni najdenih artiklov.</td></tr>`
-                                    : filtered.map((it) => {
-                                        const locs = collectLocationsForItem(it);
-                                        const locBadges = locs.length > 0
-                                            ? locs.map((l) => `<button type="button" class="btn btn-sm" style="margin:2px;" data-act="add-loc" data-sku="${esc(it.sku)}" data-stock="${esc(l.stockId)}">Šk.${l.boxNum} ${esc(l.shelf)} (${l.count})</button>`).join('')
-                                            : `<span class="muted">Brez zaloge</span>`;
-                                        return `
-                                            <tr>
-                                                <td>
-                                                    <div class="sku-code">${esc(it.sku)}</div>
-                                                    <div><strong>${esc(it.name)}</strong></div>
-                                                    <div class="muted">${esc(it.category)} · ${esc(it.boxInfo)}</div>
-                                                </td>
-                                                <td>
-                                                    <span class="pill ${it.completeSets > 0 ? 'ok' : 'danger'}">${it.completeSets} kom</span>
-                                                </td>
-                                                <td>${locBadges}</td>
-                                                <td>
-                                                    <button type="button" class="btn btn-primary btn-sm" ${it.completeSets <= 0 ? 'disabled' : ''} data-act="add-complete" data-sku="${esc(it.sku)}">+ Komplet</button>
-                                                </td>
-                                            </tr>
-                                        `;
-                                    }).join('')}
-                            </tbody>
-                        </table>
-                    </div>
+                    <div id="dispatchResultsBox" style="max-height:560px;overflow-y:auto;"></div>
                 </div>
 
-                <div>
-                    <div class="card no-print">
-                        <div class="card-head">
-                            <h2 class="card-title">Košarica izdaje (${state.dispatchCart.length})</h2>
-                            ${state.dispatchCart.length > 0 ? `<button type="button" class="btn btn-sm" id="btnClearCart">Počisti</button>` : ''}
-                        </div>
-                        ${cartRowsHtml}
-                        <div class="field" style="margin-top:12px;">
-                            <label for="dispReceiptInput">Številka računa / dobavnice (opcijsko)</label>
-                            <input id="dispReceiptInput" type="text" value="${esc(state.dispatchReceiptNo)}" placeholder="npr. 0519-101-264866">
+                <div class="card no-print">
+                    <div class="card-head">
+                        <h2 class="card-title">Seznam za izdajo</h2>
+                        <span class="pill info" id="cartBadgePill">0 poz.</span>
+                    </div>
+                    <div class="form-grid-2">
+                        <div class="field">
+                            <label for="dispReceiptInput">Št. računa / dobavnice</label>
+                            <input id="dispReceiptInput" type="text" value="${esc(state.dispatchReceiptNo)}" placeholder="npr. 2026-0412">
                         </div>
                         <div class="field">
-                            <label for="dispNoteInput">Opomba izdaje</label>
-                            <input id="dispNoteInput" type="text" value="${esc(state.dispatchNote)}" placeholder="npr. Prevzem stranke na rampi">
+                            <label for="dispNoteInput">Opomba za stranko</label>
+                            <input id="dispNoteInput" type="text" value="${esc(state.dispatchNote)}" placeholder="npr. Osebni prevzem">
                         </div>
-                        <button type="button" class="btn btn-success" id="btnSubmitDispatch" style="width:100%;" ${state.dispatchCart.length === 0 ? 'disabled' : ''}>
-                            Potrdi spletno izdajo (-zaloga)
-                        </button>
                     </div>
-                    ${lastReceiptHtml}
+                    <div id="dispatchCartBox"></div>
+                    <div class="row-gap" style="margin-top:12px;">
+                        <button type="button" class="btn btn-success" style="flex:1;" id="btnSubmitDispatch">Potrdi in knjiži izdajo</button>
+                        <button type="button" class="btn btn-danger" id="btnClearCart" style="display:none;">Izprazni</button>
+                    </div>
                 </div>
             </div>
         `;
 
+        renderDispatchResultsOnly();
+        renderDispatchCartOnly();
+
         const sInput = document.getElementById('dispatchSearchInput');
-        sInput.addEventListener('input', () => {
+        sInput?.addEventListener('input', () => {
             state.dispatchQuery = sInput.value;
-            renderTabContent();
-            const again = document.getElementById('dispatchSearchInput');
-            if (again) {
-                again.focus();
-                again.setSelectionRange(again.value.length, again.value.length);
-            }
+            renderDispatchResultsOnly();
         });
-        sInput.addEventListener('keydown', (e) => {
+        sInput?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
                 const term = sInput.value.trim();
-                const exact = state.items.find((i) => i.sku === term);
-                if (exact) {
-                    addToDispatchCart(exact.sku, 'complete_set');
+                const hit = findItemByCodeOrQuery(term);
+                if (hit) {
+                    addToDispatchCart(hit.item.sku, 'complete_set');
                     state.dispatchQuery = '';
-                    renderTabContent();
-                    const again = document.getElementById('dispatchSearchInput');
-                    if (again) again.focus();
-                } else {
-                    showToast(`Šifra "${term}" ni bila najdena.`, 'err');
+                    sInput.value = '';
+                    renderDispatchResultsOnly();
+                } else if (term) {
+                    showToast(`Koda "${term}" ni bila najdena v zalogi.`, 'err');
                 }
             }
         });
 
+        document.getElementById('btnDispatchScan')?.addEventListener('click', () => {
+            openCameraScanner({
+                title: 'Skeniraj črtno kodo za izdajo',
+                continuous: true,
+                onSwitchToReceipt: openReceiptScannerForDispatch,
+                onDetected: (code) => {
+                    const hit = findItemByCodeOrQuery(code);
+                    if (hit) {
+                        addToDispatchCart(hit.item.sku, 'complete_set');
+                    } else {
+                        showToast(`Neznana koda: ${code}`, 'err');
+                        openPairUnknownBarcodeModal(code);
+                    }
+                },
+            });
+        });
+        document.getElementById('btnDispatchScanReceipt')?.addEventListener('click', openReceiptScannerForDispatch);
+
         document.getElementById('dispReceiptInput')?.addEventListener('input', (e) => { state.dispatchReceiptNo = e.target.value; });
         document.getElementById('dispNoteInput')?.addEventListener('input', (e) => { state.dispatchNote = e.target.value; });
+        document.getElementById('btnPrintDispatch')?.addEventListener('click', () => window.print());
         document.getElementById('btnClearCart')?.addEventListener('click', () => {
             state.dispatchCart = [];
-            renderTabContent();
+            renderDispatchCartOnly();
         });
-        document.getElementById('btnPrintDispatch')?.addEventListener('click', () => window.print());
 
-        container.querySelectorAll('[data-act="add-complete"]').forEach((btn) => {
-            btn.addEventListener('click', () => addToDispatchCart(btn.dataset.sku, 'complete_set'));
-        });
-        container.querySelectorAll('[data-act="add-loc"]').forEach((btn) => {
-            btn.addEventListener('click', () => {
+        document.getElementById('dispatchResultsBox')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-act]');
+            if (!btn) return;
+            if (btn.dataset.act === 'add-complete') addToDispatchCart(btn.dataset.sku, 'complete_set');
+            if (btn.dataset.act === 'add-loc') {
                 const it = state.items.find((i) => i.sku === btn.dataset.sku);
-                if (!it) return;
-                const loc = collectLocationsForItem(it).find((l) => l.stockId === btn.dataset.stock);
-                if (loc) addToDispatchCart(it.sku, 'location', loc);
-            });
+                const loc = it ? collectLocationsForItem(it).find((l) => l.stockId === btn.dataset.stock) : null;
+                if (it && loc) addToDispatchCart(it.sku, 'location', loc);
+            }
         });
-        container.querySelectorAll('[data-act="cart-remove"]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                state.dispatchCart.splice(Number(btn.dataset.idx), 1);
-                renderTabContent();
-            });
+
+        const cartBox = document.getElementById('dispatchCartBox');
+        cartBox?.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-act]');
+            if (!btn) return;
+            const idx = Number(btn.dataset.idx);
+            const c = state.dispatchCart[idx];
+            if (!c) return;
+            if (btn.dataset.act === 'cart-remove') state.dispatchCart.splice(idx, 1);
+            if (btn.dataset.act === 'cart-dec' && c.qty > 1) c.qty--;
+            if (btn.dataset.act === 'cart-inc' && c.qty < c.maxQty) c.qty++;
+            renderDispatchCartOnly();
         });
-        container.querySelectorAll('[data-act="cart-dec"]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const c = state.dispatchCart[Number(btn.dataset.idx)];
-                if (c && c.qty > 1) { c.qty--; renderTabContent(); }
-            });
-        });
-        container.querySelectorAll('[data-act="cart-inc"]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const c = state.dispatchCart[Number(btn.dataset.idx)];
-                if (c && c.qty < c.maxQty) { c.qty++; renderTabContent(); }
-            });
-        });
-        container.querySelectorAll('[data-act="cart-qty"]').forEach((inp) => {
-            inp.addEventListener('change', () => {
-                const c = state.dispatchCart[Number(inp.dataset.idx)];
-                if (!c) return;
-                const val = Math.max(1, Math.min(c.maxQty, parseInt(inp.value, 10) || 1));
-                c.qty = val;
-                renderTabContent();
-            });
+        cartBox?.addEventListener('change', (e) => {
+            const inp = e.target.closest('input[data-act="cart-qty"]');
+            if (!inp) return;
+            const c = state.dispatchCart[Number(inp.dataset.idx)];
+            if (!c) return;
+            c.qty = Math.max(1, Math.min(c.maxQty, parseInt(inp.value, 10) || 1));
+            renderDispatchCartOnly();
         });
 
         document.getElementById('btnSubmitDispatch')?.addEventListener('click', async () => {
@@ -623,16 +1250,17 @@
                 if (res.syncMeta) state.syncMeta = res.syncMeta;
                 buildAuditRowsFromInventory();
                 state.lastDispatchReceipt = {
-                    time: fmtDateTime(new Date().toISOString()),
-                    user: state.user.displayName,
                     receiptNo: payload.receiptNo,
+                    note: payload.note,
                     summary: res.summary || [],
+                    at: res.syncMeta?.serverTime || new Date().toISOString(),
+                    actor: state.user?.displayName || state.user?.username,
                 };
                 state.dispatchCart = [];
                 state.dispatchReceiptNo = '';
                 state.dispatchNote = '';
                 updateTopBarMeta();
-                showToast(`Izdaja uspešna (${res.dispatchedCount} postavk).`);
+                showToast(`Izdaja uspešno knjižena (${res.dispatchedCount} postavk).`);
                 renderTabContent();
             } catch (err) {
                 btn.disabled = false;
@@ -641,62 +1269,102 @@
         });
     }
 
-    // --- RENDER: TAB 2 - INVENTURA ---
+    // --- TAB 3: INVENTURA ---
     function getFilteredAuditRows() {
-        const all = Object.values(state.auditMap);
         const q = state.auditSearch.trim().toLowerCase();
-        return all.filter((r) => {
-            if (state.auditWhFilter !== 'all' && r.warehouse !== state.auditWhFilter) return false;
-            if (state.auditShelfFilter !== 'all' && r.shelf !== state.auditShelfFilter) return false;
-            if (state.auditStatusFilter === 'diff' && !(r.isCounted && r.countedCount !== r.bookCount)) return false;
-            if (state.auditStatusFilter === 'uncounted' && r.isCounted) return false;
-            if (q && !r.sku.toLowerCase().includes(q) && !r.name.toLowerCase().includes(q) && !r.shelf.toLowerCase().includes(q)) return false;
-            return true;
-        }).sort((a, b) => a.shelf.localeCompare(b.shelf) || a.name.localeCompare(b.name) || (a.boxNum - b.boxNum));
+        return Object.values(state.auditMap)
+            .filter((r) => {
+                if (state.auditWhFilter !== 'all' && r.warehouse !== state.auditWhFilter) return false;
+                if (state.auditShelfFilter !== 'all' && r.shelf !== state.auditShelfFilter) return false;
+                if (state.auditStatusFilter === 'diff' && (!r.isCounted || r.countedCount === r.bookCount)) return false;
+                if (state.auditStatusFilter === 'uncounted' && r.isCounted) return false;
+                if (q) {
+                    const hitBc = (r.barcodes || []).some((b) => String(b.barcode).toLowerCase().includes(q));
+                    if (!r.sku.toLowerCase().includes(q) && !r.name.toLowerCase().includes(q) && !r.shelf.toLowerCase().includes(q) && !hitBc) {
+                        return false;
+                    }
+                }
+                return true;
+            })
+            .sort((a, b) => a.shelf.localeCompare(b.shelf) || a.sku.localeCompare(b.sku) || a.boxNum - b.boxNum);
+    }
+
+    function refreshAuditHeaderMetrics() {
+        const all = Object.values(state.auditMap);
+        const countedCount = all.filter((r) => r.isCounted).length;
+        const diffRows = all.filter((r) => r.isCounted && r.countedCount !== r.bookCount);
+        const pct = all.length > 0 ? Math.round((countedCount / all.length) * 100) : 0;
+
+        const lbl = document.getElementById('auditProgressLabel');
+        if (lbl) lbl.textContent = `Prešteto ${countedCount} / ${all.length} pozicij (${pct}%) · Neskladja: ${diffRows.length}`;
+        const fill = document.getElementById('auditProgressFill');
+        if (fill) fill.style.width = `${pct}%`;
+        const applyBtn = document.getElementById('btnApplyAudit');
+        if (applyBtn) {
+            applyBtn.disabled = diffRows.length === 0;
+            applyBtn.textContent = `Uskladi zalogo (${diffRows.length} sprememb)`;
+        }
     }
 
     function updateAuditDiffCell(stockId) {
-        const entry = state.auditMap[stockId];
-        if (!entry) return;
-        const row = document.querySelector(`tr[data-stock-id="${CSS.escape(stockId)}"]`);
-        if (!row) return;
-        const diffCell = row.querySelector('[data-role="audit-diff"]');
-        const inp = row.querySelector('[data-act="audit-input"]');
-        if (inp && Number(inp.value) !== entry.countedCount) {
-            inp.value = String(entry.countedCount);
+        const r = state.auditMap[stockId];
+        if (!r) return;
+        const diffEl = document.getElementById(`diff_${stockId}`);
+        if (diffEl) {
+            const diff = r.countedCount - r.bookCount;
+            const cls = diff === 0 ? 'ok' : (diff > 0 ? 'info' : 'danger');
+            const label = r.isCounted ? (diff === 0 ? 'OK' : (diff > 0 ? `+${diff}` : String(diff))) : 'Neprešteto';
+            diffEl.innerHTML = `<span class="pill ${r.isCounted ? cls : ''}">${label}</span>`;
         }
-        if (diffCell) {
-            const diff = entry.countedCount - entry.bookCount;
-            if (!entry.isCounted) {
-                diffCell.innerHTML = `<span class="pill">Neprešteto</span>`;
-            } else if (diff === 0) {
-                diffCell.innerHTML = `<span class="pill ok">Usklajeno (0)</span>`;
-            } else {
-                const sign = diff > 0 ? `+${diff}` : String(diff);
-                diffCell.innerHTML = `<span class="pill warn">Odstopanje (${sign})</span>`;
-            }
+        const inp = document.querySelector(`input[data-act="audit-input"][data-id="${CSS.escape(stockId)}"]`);
+        if (inp && Number(inp.value) !== r.countedCount) inp.value = String(r.countedCount);
+        saveAuditDraft();
+        refreshAuditHeaderMetrics();
+    }
+
+    function renderAuditTableRowsOnly() {
+        const tbody = document.getElementById('auditTableBody');
+        if (!tbody) return;
+        const filtered = getFilteredAuditRows();
+        if (filtered.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="6" class="muted">Ni vrstic za trenutni filter.</td></tr>`;
+            return;
         }
-        // Osveži KPI števce
-        const all = Object.values(state.auditMap);
-        const counted = all.filter((r) => r.isCounted);
-        const diffs = counted.filter((r) => r.countedCount !== r.bookCount);
-        const kpiCounted = document.getElementById('kpiAuditCounted');
-        const kpiDiffs = document.getElementById('kpiAuditDiffs');
-        const btnApply = document.getElementById('btnApplyAudit');
-        if (kpiCounted) kpiCounted.textContent = String(counted.length);
-        if (kpiDiffs) kpiDiffs.textContent = String(diffs.length);
-        if (btnApply) {
-            btnApply.textContent = `Potrdi in uskladi zalogo (${diffs.length} sprememb)`;
-            btnApply.disabled = diffs.length === 0;
-        }
+        tbody.innerHTML = filtered.map((r) => {
+            const diff = r.countedCount - r.bookCount;
+            const pillCls = r.isCounted ? (diff === 0 ? 'ok' : (diff > 0 ? 'info' : 'danger')) : '';
+            const pillTxt = r.isCounted ? (diff === 0 ? 'OK' : (diff > 0 ? `+${diff}` : String(diff))) : 'Neprešteto';
+            return `
+                <tr>
+                    <td>
+                        <div class="sku-code">${esc(r.sku)}</div>
+                        <div>${esc(r.name)}</div>
+                        <div class="muted">Škatla ${r.boxNum}/${r.boxTotal}</div>
+                    </td>
+                    <td>
+                        <div><strong>${esc(r.shelf)}</strong></div>
+                        <div class="muted">${esc(warehouseLabel(r.warehouse))}</div>
+                    </td>
+                    <td><strong>${r.bookCount}</strong></td>
+                    <td>
+                        <div class="qty-ctrl">
+                            <button type="button" class="btn btn-sm no-print" data-act="audit-dec" data-id="${esc(r.stockId)}">−</button>
+                            <input type="number" min="0" value="${r.countedCount}" data-act="audit-input" data-id="${esc(r.stockId)}">
+                            <button type="button" class="btn btn-sm no-print" data-act="audit-inc" data-id="${esc(r.stockId)}">+</button>
+                            <button type="button" class="btn btn-sm no-print" title="Označi kot OK" data-act="audit-match" data-id="${esc(r.stockId)}">✓</button>
+                        </div>
+                    </td>
+                    <td id="diff_${esc(r.stockId)}"><span class="pill ${pillCls}">${pillTxt}</span></td>
+                </tr>
+            `;
+        }).join('');
+        refreshAuditHeaderMetrics();
     }
 
     function exportAuditCsv(rows) {
-        const lines = ['"SKU";"Artikel";"Škatla";"Regal";"Skladišče";"Knjižno";"Prešteto";"Razlika"'];
+        const lines = ['"SKU";"Artikel";"Škatla";"Polica";"Knjigovodsko";"Prešteto";"Razlika"'];
         for (const r of rows) {
-            const diff = r.isCounted ? (r.countedCount - r.bookCount) : '';
-            const cVal = r.isCounted ? r.countedCount : '';
-            lines.push(`"${r.sku}";"${r.name.replace(/"/g, '""')}";"${r.boxNum}/${r.boxTotal}";"${r.shelf.replace(/"/g, '""')}";"${warehouseLabel(r.warehouse)}";${r.bookCount};${cVal};${diff}`);
+            lines.push(`"${r.sku}";"${r.name.replace(/"/g, '""')}";${r.boxNum}/${r.boxTotal};"${r.shelf.replace(/"/g, '""')}";${r.bookCount};${r.countedCount};${r.countedCount - r.bookCount}`);
         }
         const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
         const a = document.createElement('a');
@@ -707,203 +1375,175 @@
     }
 
     function renderInventuraTab(container) {
-        const allRows = Object.values(state.auditMap);
-        const shelves = [...new Set(allRows.map((r) => r.shelf))].sort();
-        const filtered = getFilteredAuditRows();
-        const countedCnt = allRows.filter((r) => r.isCounted).length;
-        const diffCnt = allRows.filter((r) => r.isCounted && r.countedCount !== r.bookCount).length;
+        const all = Object.values(state.auditMap);
+        const shelves = Array.from(new Set(all.filter((r) => state.auditWhFilter === 'all' || r.warehouse === state.auditWhFilter).map((r) => r.shelf))).sort();
 
         container.innerHTML = `
-            <div class="kpi-grid">
-                <div class="kpi-tile"><div class="kpi-val">${allRows.length}</div><div class="kpi-lbl">Vseh pozicij</div></div>
-                <div class="kpi-tile"><div class="kpi-val" id="kpiAuditCounted" style="color:var(--primary);">${countedCnt}</div><div class="kpi-lbl">Prešteto</div></div>
-                <div class="kpi-tile"><div class="kpi-val" id="kpiAuditDiffs" style="color:var(--warning);">${diffCnt}</div><div class="kpi-lbl">Odstopanja</div></div>
+            <div class="print-only">
+                <h1 style="margin:0 0 4px;">INVENTURNI ZAPISNIK</h1>
+                <div>Datum: ${esc(fmtDateTime(new Date().toISOString()))} · Izvedel: ${esc(state.user?.displayName || state.user?.username)}</div>
             </div>
-
-            <div class="card no-print">
-                <div class="card-head">
+            <div class="card">
+                <div class="card-head no-print">
                     <div>
-                        <h2 class="card-title">Spletna inventura po regalih</h2>
-                        <div class="muted">Preštej fizično stanje in uskladi knjižno zalogo s strežnikom</div>
+                        <h2 class="card-title">Spletna inventura in štetje zaloge</h2>
+                        <div class="muted" id="auditProgressLabel">Nalaganje...</div>
                     </div>
                     <div class="row-gap">
-                        <button type="button" class="btn btn-sm" id="btnAuditCsv">Izvoz CSV</button>
+                        <button type="button" class="btn btn-primary btn-sm" id="btnAuditScanCam">📷 Skeniraj v inventuro</button>
                         <button type="button" class="btn btn-sm" id="btnAuditPrint">Natisni zapisnik</button>
+                        <button type="button" class="btn btn-sm" id="btnAuditCsv">Izvoz CSV</button>
                         <button type="button" class="btn btn-danger btn-sm" id="btnAuditReset">Ponastavi štetje</button>
                     </div>
                 </div>
-
-                <div class="row-gap" style="margin-bottom:10px;">
-                    <div style="flex:1; min-width:180px;">
-                        <select id="auditWhSelect">
-                            <option value="all">Vsa skladišča</option>
-                            ${state.warehouses.map((w) => `<option value="${esc(w.id)}" ${state.auditWhFilter === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}
-                        </select>
-                    </div>
-                    <div style="flex:1; min-width:180px;">
-                        <select id="auditShelfSelect">
-                            <option value="all">Vsi regali in police</option>
-                            ${shelves.map((s) => `<option value="${esc(s)}" ${state.auditShelfFilter === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
-                        </select>
-                    </div>
-                    <div style="flex:1.4; min-width:220px;">
-                        <input id="auditScanInput" type="text" value="${esc(state.auditSearch)}" placeholder="Išči ali skeniraj SKU (+ Enter za +1)...">
-                    </div>
+                <div class="progress-track no-print"><div class="progress-fill" id="auditProgressFill" style="width:0%"></div></div>
+                <div class="row-gap no-print" style="margin-bottom:12px;">
+                    <select id="auditWhSelect" style="max-width:210px;">
+                        <option value="all">Vsa skladišča</option>
+                        ${state.warehouses.map((w) => `<option value="${esc(w.id)}" ${state.auditWhFilter === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}
+                    </select>
+                    <select id="auditShelfSelect" style="max-width:210px;">
+                        <option value="all">Vse police</option>
+                        ${shelves.map((s) => `<option value="${esc(s)}" ${state.auditShelfFilter === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+                    </select>
+                    <select id="auditStatusSelect" style="max-width:190px;">
+                        <option value="all" ${state.auditStatusFilter === 'all' ? 'selected' : ''}>Vse vrstice</option>
+                        <option value="diff" ${state.auditStatusFilter === 'diff' ? 'selected' : ''}>Samo razlike</option>
+                        <option value="uncounted" ${state.auditStatusFilter === 'uncounted' ? 'selected' : ''}>Še neprešteto</option>
+                    </select>
+                    <input id="auditScanInput" type="text" value="${esc(state.auditSearch)}" placeholder="Išči ali skeniraj + Enter (+1)..." style="flex:1;min-width:200px;">
                 </div>
-
-                <div class="chips">
-                    <button type="button" class="chip ${state.auditStatusFilter === 'all' ? 'active' : ''}" data-audit-filter="all">Vse (${allRows.length})</button>
-                    <button type="button" class="chip ${state.auditStatusFilter === 'diff' ? 'active' : ''}" data-audit-filter="diff">Samo odstopanja (${diffCnt})</button>
-                    <button type="button" class="chip ${state.auditStatusFilter === 'uncounted' ? 'active' : ''}" data-audit-filter="uncounted">Neprešteto</button>
-                </div>
-            </div>
-
-            <div class="card">
                 <div class="table-wrap">
                     <table>
                         <thead>
-                            <tr>
-                                <th>Šifra / Artikel</th>
-                                <th>Regal / Škatla</th>
-                                <th>Knjižno</th>
-                                <th>Prešteto</th>
-                                <th>Status</th>
-                            </tr>
+                            <tr><th>Šifra / Artikel</th><th>Lokacija</th><th>Sistem</th><th>Prešteto</th><th>Status</th></tr>
                         </thead>
-                        <tbody>
-                            ${filtered.length === 0
-                                ? `<tr><td colspan="5" class="muted">Ni pozicij za izbrane filtre.</td></tr>`
-                                : filtered.map((r) => {
-                                    const diff = r.countedCount - r.bookCount;
-                                    const statusHtml = !r.isCounted
-                                        ? `<span class="pill">Neprešteto</span>`
-                                        : (diff === 0
-                                            ? `<span class="pill ok">Usklajeno (0)</span>`
-                                            : `<span class="pill warn">Odstopanje (${diff > 0 ? '+' + diff : diff})</span>`);
-                                    return `
-                                        <tr data-stock-id="${esc(r.stockId)}">
-                                            <td>
-                                                <div class="sku-code">${esc(r.sku)}</div>
-                                                <div><strong>${esc(r.name)}</strong></div>
-                                            </td>
-                                            <td>
-                                                <div><strong>${esc(r.shelf)}</strong></div>
-                                                <div class="muted">Šk. ${r.boxNum}/${r.boxTotal} · ${esc(warehouseLabel(r.warehouse))}</div>
-                                            </td>
-                                            <td><strong>${r.bookCount}</strong></td>
-                                            <td>
-                                                <div class="qty-ctrl">
-                                                    <button type="button" class="btn btn-sm no-print" data-act="audit-dec" data-id="${esc(r.stockId)}">−</button>
-                                                    <input type="number" min="0" value="${r.countedCount}" data-act="audit-input" data-id="${esc(r.stockId)}">
-                                                    <button type="button" class="btn btn-sm no-print" data-act="audit-inc" data-id="${esc(r.stockId)}">+</button>
-                                                    <button type="button" class="btn btn-sm no-print" title="Označi kot usklajeno" data-act="audit-match" data-id="${esc(r.stockId)}">✓</button>
-                                                </div>
-                                            </td>
-                                            <td data-role="audit-diff">${statusHtml}</td>
-                                        </tr>
-                                    `;
-                                }).join('')}
-                        </tbody>
+                        <tbody id="auditTableBody"></tbody>
                     </table>
                 </div>
-
-                <div class="row-gap no-print" style="margin-top:14px; justify-content:space-between;">
-                    <input id="auditNoteInput" type="text" style="flex:1; min-width:220px;" value="${esc(state.auditNote)}" placeholder="Opomba inventure (npr. Redni popis december)">
-                    <button type="button" class="btn btn-success" id="btnApplyAudit" ${diffCnt === 0 ? 'disabled' : ''}>
-                        Potrdi in uskladi zalogo (${diffCnt} sprememb)
-                    </button>
+                <div class="row-gap no-print" style="margin-top:14px;justify-content:space-between;">
+                    <input id="auditNoteInput" type="text" value="${esc(state.auditNote)}" placeholder="Opomba inventure (npr. Mesečni popis)" style="flex:1;min-width:220px;">
+                    <button type="button" class="btn btn-success" id="btnApplyAudit">Uskladi zalogo</button>
+                </div>
+                <div class="print-only">
+                    <div class="print-signatures">
+                        <div class="print-sign-line">Popis opravil: _____________________</div>
+                        <div class="print-sign-line">Odobril vodja: _____________________</div>
+                    </div>
                 </div>
             </div>
         `;
 
-        document.getElementById('auditWhSelect').addEventListener('change', (e) => {
+        renderAuditTableRowsOnly();
+
+        document.getElementById('auditWhSelect')?.addEventListener('change', (e) => {
             state.auditWhFilter = e.target.value;
+            state.auditShelfFilter = 'all';
             renderTabContent();
         });
-        document.getElementById('auditShelfSelect').addEventListener('change', (e) => {
+        document.getElementById('auditShelfSelect')?.addEventListener('change', (e) => {
             state.auditShelfFilter = e.target.value;
-            renderTabContent();
+            renderAuditTableRowsOnly();
         });
-        container.querySelectorAll('[data-audit-filter]').forEach((chip) => {
-            chip.addEventListener('click', () => {
-                state.auditStatusFilter = chip.dataset.auditFilter;
-                renderTabContent();
-            });
+        document.getElementById('auditStatusSelect')?.addEventListener('change', (e) => {
+            state.auditStatusFilter = e.target.value;
+            renderAuditTableRowsOnly();
         });
 
         const scanInp = document.getElementById('auditScanInput');
-        scanInp.addEventListener('input', () => {
+        scanInp?.addEventListener('input', () => {
             state.auditSearch = scanInp.value;
-            renderTabContent();
-            const again = document.getElementById('auditScanInput');
-            if (again) {
-                again.focus();
-                again.setSelectionRange(again.value.length, again.value.length);
-            }
+            renderAuditTableRowsOnly();
         });
-        scanInp.addEventListener('keydown', (e) => {
+
+        function applyAuditScanHit(term) {
+            const hit = findItemByCodeOrQuery(term);
+            const targetSku = hit ? hit.item.sku : term;
+            const boxFilter = hit && hit.matchedBarcode ? hit.matchedBarcode.boxNum : null;
+            const rows = getFilteredAuditRows();
+            const match = rows.find((r) => r.sku === targetSku && (!boxFilter || r.boxNum === boxFilter))
+                || Object.values(state.auditMap).find((r) => r.sku === targetSku && (!boxFilter || r.boxNum === boxFilter));
+            if (match) {
+                match.countedCount = (match.isCounted ? match.countedCount : 0) + 1;
+                match.isCounted = true;
+                saveAuditDraft();
+                showToast(`+1 na ${match.sku} (${match.shelf}): zdaj ${match.countedCount}`);
+                renderAuditTableRowsOnly();
+                return true;
+            }
+            return false;
+        }
+
+        scanInp?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
                 const term = scanInp.value.trim();
-                const match = getFilteredAuditRows().find((r) => r.sku === term)
-                    || Object.values(state.auditMap).find((r) => r.sku === term);
-                if (match) {
-                    match.countedCount = (match.isCounted ? match.countedCount : 0) + 1;
-                    match.isCounted = true;
+                if (!term) return;
+                if (applyAuditScanHit(term)) {
                     state.auditSearch = '';
-                    showToast(`+1 na ${match.sku} (${match.shelf}): zdaj ${match.countedCount}`);
-                    renderTabContent();
-                    document.getElementById('auditScanInput')?.focus();
+                    scanInp.value = '';
+                    renderAuditTableRowsOnly();
                 } else {
-                    showToast(`Šifra "${term}" ni bila najdena v inventuri.`, 'err');
+                    showToast(`Koda "${term}" ni bila najdena v inventuri.`, 'err');
                 }
             }
         });
 
-        container.querySelectorAll('[data-act="audit-dec"]').forEach((b) => {
-            b.addEventListener('click', () => {
-                const entry = state.auditMap[b.dataset.id];
-                if (!entry) return;
-                entry.countedCount = Math.max(0, (entry.isCounted ? entry.countedCount : entry.bookCount) - 1);
-                entry.isCounted = true;
-                updateAuditDiffCell(entry.stockId);
-            });
-        });
-        container.querySelectorAll('[data-act="audit-inc"]').forEach((b) => {
-            b.addEventListener('click', () => {
-                const entry = state.auditMap[b.dataset.id];
-                if (!entry) return;
-                entry.countedCount = (entry.isCounted ? entry.countedCount : entry.bookCount) + 1;
-                entry.isCounted = true;
-                updateAuditDiffCell(entry.stockId);
-            });
-        });
-        container.querySelectorAll('[data-act="audit-match"]').forEach((b) => {
-            b.addEventListener('click', () => {
-                const entry = state.auditMap[b.dataset.id];
-                if (!entry) return;
-                entry.countedCount = entry.bookCount;
-                entry.isCounted = true;
-                updateAuditDiffCell(entry.stockId);
-            });
-        });
-        container.querySelectorAll('[data-act="audit-input"]').forEach((inp) => {
-            inp.addEventListener('input', () => {
-                const entry = state.auditMap[inp.dataset.id];
-                if (!entry) return;
-                entry.countedCount = Math.max(0, parseInt(inp.value, 10) || 0);
-                entry.isCounted = true;
-                updateAuditDiffCell(entry.stockId);
+        document.getElementById('btnAuditScanCam')?.addEventListener('click', () => {
+            openCameraScanner({
+                title: 'Skeniraj v inventuro (+1 kos)',
+                continuous: true,
+                onDetected: (code) => {
+                    if (!applyAuditScanHit(code)) {
+                        showToast(`Neznana koda: ${code}`, 'err');
+                    }
+                },
             });
         });
 
-        document.getElementById('auditNoteInput')?.addEventListener('input', (e) => { state.auditNote = e.target.value; });
+        const tbody = document.getElementById('auditTableBody');
+        tbody?.addEventListener('click', (e) => {
+            const b = e.target.closest('button[data-act]');
+            if (!b) return;
+            const entry = state.auditMap[b.dataset.id];
+            if (!entry) return;
+            if (b.dataset.act === 'audit-dec') entry.countedCount = Math.max(0, (entry.isCounted ? entry.countedCount : entry.bookCount) - 1);
+            if (b.dataset.act === 'audit-inc') entry.countedCount = (entry.isCounted ? entry.countedCount : entry.bookCount) + 1;
+            if (b.dataset.act === 'audit-match') entry.countedCount = entry.bookCount;
+            entry.isCounted = true;
+            updateAuditDiffCell(entry.stockId);
+        });
+        tbody?.addEventListener('input', (e) => {
+            const inp = e.target.closest('input[data-act="audit-input"]');
+            if (!inp) return;
+            const entry = state.auditMap[inp.dataset.id];
+            if (!entry) return;
+            entry.countedCount = Math.max(0, parseInt(inp.value, 10) || 0);
+            entry.isCounted = true;
+            updateAuditDiffCell(entry.stockId);
+        });
+
+        document.getElementById('auditNoteInput')?.addEventListener('input', (e) => {
+            state.auditNote = e.target.value;
+            saveAuditDraft();
+        });
         document.getElementById('btnAuditPrint')?.addEventListener('click', () => window.print());
-        document.getElementById('btnAuditCsv')?.addEventListener('click', () => exportAuditCsv(filtered));
+        document.getElementById('btnAuditCsv')?.addEventListener('click', () => exportAuditCsv(getFilteredAuditRows()));
         document.getElementById('btnAuditReset')?.addEventListener('click', () => {
-            state.auditMap = {};
-            buildAuditRowsFromInventory();
-            renderTabContent();
+            openConfirmModal({
+                title: 'Ponastavi štetje inventure?',
+                message: 'Vsa doslej prešteta števila v osnutku bodo izbrisana in ponastavljena na sistemsko stanje.',
+                confirmLabel: 'Ponastavi',
+                danger: true,
+                onConfirm: () => {
+                    clearAuditDraft();
+                    state.auditMap = {};
+                    state.auditNote = '';
+                    buildAuditRowsFromInventory();
+                    renderTabContent();
+                    showToast('Štetje ponastavljeno.');
+                },
+            });
         });
 
         document.getElementById('btnApplyAudit')?.addEventListener('click', async () => {
@@ -929,9 +1569,10 @@
                 });
                 state.items = res.items || state.items;
                 if (res.syncMeta) state.syncMeta = res.syncMeta;
+                clearAuditDraft();
                 state.auditMap = {};
-                buildAuditRowsFromInventory();
                 state.auditNote = '';
+                buildAuditRowsFromInventory();
                 updateTopBarMeta();
                 showToast(`Inventura shranjena (${res.adjustedCount} usklajenih pozicij).`);
                 renderTabContent();
@@ -942,11 +1583,599 @@
         });
     }
 
-    // --- RENDER: TAB 3 - ZALOGA ---
+    // --- ARTICLE & BARCODE MODALS ---
+    function openArticleEditModal(existingItem = null) {
+        const isEdit = !!existingItem;
+        const firstWh = state.warehouses[0]?.id || 'spodnje';
+        openModal({
+            title: isEdit ? `Uredi artikel ${existingItem.sku}` : 'Nov artikel',
+            subtitle: isEdit ? existingItem.name : 'Dodaj izdelek neposredno v skladišče',
+            bodyHtml: `
+                <form id="artEditForm">
+                    <div class="form-grid-2">
+                        <div class="field">
+                            <label for="aeSku">Šifra (SKU) *</label>
+                            <input id="aeSku" type="text" required maxlength="64" value="${esc(existingItem?.sku || '')}" ${isEdit ? 'readonly' : ''}>
+                        </div>
+                        <div class="field">
+                            <label for="aeCat">Kategorija</label>
+                            <input id="aeCat" type="text" value="${esc(existingItem?.category || 'Pohištvo')}">
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="aeName">Naziv artikla *</label>
+                        <input id="aeName" type="text" required maxlength="190" value="${esc(existingItem?.name || '')}">
+                    </div>
+                    <div class="form-grid-2">
+                        <div class="field">
+                            <label for="aeBoxTotal">Število škatel v kompletu</label>
+                            <input id="aeBoxTotal" type="number" min="1" max="99" value="${existingItem?.boxTotal || 1}">
+                        </div>
+                        <div class="field">
+                            <label for="aeMinQty">Minimalna zaloga (opozorilo)</label>
+                            <input id="aeMinQty" type="number" min="0" value="${existingItem?.minQuantity ?? 1}">
+                        </div>
+                    </div>
+                    <div class="form-grid-2">
+                        <div class="field">
+                            <label for="aeUnit">Enota</label>
+                            <input id="aeUnit" type="text" value="${esc(existingItem?.unit || 'kos')}">
+                        </div>
+                        <div class="field">
+                            <label for="aeWh">Primarno skladišče</label>
+                            <select id="aeWh">
+                                ${state.warehouses.map((w) => `<option value="${esc(w.id)}" ${(existingItem?.primaryWarehouse || firstWh) === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    ${!isEdit ? `
+                        <div class="form-grid-2">
+                            <div class="field">
+                                <label for="aeInitShelf">Začetna polica / regal (opcijsko)</label>
+                                <input id="aeInitShelf" type="text" placeholder="npr. Regal A-01">
+                            </div>
+                            <div class="field">
+                                <label for="aeInitCount">Začetna količina (kompleti)</label>
+                                <input id="aeInitCount" type="number" min="0" value="1">
+                            </div>
+                        </div>
+                    ` : ''}
+                    <div class="field">
+                        <label for="aeNotes">Opombe</label>
+                        <textarea id="aeNotes" rows="2">${esc(existingItem?.notes || '')}</textarea>
+                    </div>
+                    <div class="row-gap" style="justify-content:flex-end;">
+                        <button type="button" class="btn" id="btnCancelArtEdit">Prekliči</button>
+                        <button type="submit" class="btn btn-primary">${isEdit ? 'Shrani spremembe' : 'Ustvari artikel'}</button>
+                    </div>
+                </form>
+            `,
+            onMount: () => {
+                document.getElementById('btnCancelArtEdit')?.addEventListener('click', closeModal);
+                document.getElementById('artEditForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const payload = {
+                        sku: document.getElementById('aeSku').value.trim(),
+                        name: document.getElementById('aeName').value.trim(),
+                        category: document.getElementById('aeCat').value.trim(),
+                        boxTotal: Math.max(1, parseInt(document.getElementById('aeBoxTotal').value, 10) || 1),
+                        minQuantity: Math.max(0, parseInt(document.getElementById('aeMinQty').value, 10) || 0),
+                        unit: document.getElementById('aeUnit').value.trim() || 'kos',
+                        primaryWarehouse: document.getElementById('aeWh').value,
+                        notes: document.getElementById('aeNotes').value.trim(),
+                    };
+                    if (!isEdit) {
+                        const shelf = document.getElementById('aeInitShelf').value.trim();
+                        if (shelf) {
+                            payload.initialShelf = shelf;
+                            payload.initialWarehouse = payload.primaryWarehouse;
+                            payload.initialCount = Math.max(0, parseInt(document.getElementById('aeInitCount').value, 10) || 0);
+                        }
+                    }
+                    try {
+                        await api('article_save', { method: 'POST', body: payload });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast(isEdit ? 'Artikel posodobljen.' : `Artikel ${payload.sku} ustvarjen.`);
+                        closeModal();
+                        renderTabContent();
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+            },
+        });
+    }
+
+    function openPairUnknownBarcodeModal(barcode) {
+        openModal({
+            title: `Poveži črtno kodo: ${barcode}`,
+            subtitle: 'Koda še ni povezana z izdelkom. Izberi artikel za parjenje.',
+            small: true,
+            bodyHtml: `
+                <form id="pairUnknownForm">
+                    <div class="field">
+                        <label for="puSearch">Filtriraj artikel</label>
+                        <input id="puSearch" type="text" placeholder="Vpiši SKU ali naziv...">
+                    </div>
+                    <div class="field">
+                        <label for="puSkuSelect">Artikel</label>
+                        <select id="puSkuSelect" required>
+                            ${state.items.map((it) => `<option value="${esc(it.sku)}">${esc(it.sku)} — ${esc(it.name)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="form-grid-2">
+                        <div class="field">
+                            <label for="puBoxNum">Škatla št.</label>
+                            <input id="puBoxNum" type="number" min="1" value="1">
+                        </div>
+                        <div class="field">
+                            <label for="puLabel">Opomba (opcijsko)</label>
+                            <input id="puLabel" type="text" placeholder="npr. EAN-13">
+                        </div>
+                    </div>
+                    <div class="row-gap" style="justify-content:flex-end;">
+                        <button type="button" class="btn" id="btnCancelPU">Prekliči</button>
+                        <button type="submit" class="btn btn-primary" ${state.items.length === 0 ? 'disabled' : ''}>Poveži kodo</button>
+                    </div>
+                </form>
+            `,
+            onMount: () => {
+                document.getElementById('btnCancelPU')?.addEventListener('click', closeModal);
+                document.getElementById('puSearch')?.addEventListener('input', (e) => {
+                    const q = e.target.value.trim().toLowerCase();
+                    const sel = document.getElementById('puSkuSelect');
+                    if (!sel) return;
+                    const list = q ? state.items.filter((it) => it.sku.toLowerCase().includes(q) || it.name.toLowerCase().includes(q)) : state.items;
+                    sel.innerHTML = list.map((it) => `<option value="${esc(it.sku)}">${esc(it.sku)} — ${esc(it.name)}</option>`).join('');
+                });
+                document.getElementById('pairUnknownForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const sku = document.getElementById('puSkuSelect').value;
+                    if (!sku) return;
+                    try {
+                        await api('barcode_pair', {
+                            method: 'POST',
+                            body: {
+                                barcode,
+                                sku,
+                                boxNum: parseInt(document.getElementById('puBoxNum').value, 10) || 1,
+                                label: document.getElementById('puLabel').value.trim(),
+                            },
+                        });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast(`Koda ${barcode} povezana s ${sku}.`);
+                        closeModal();
+                        renderTabContent();
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+            },
+        });
+    }
+
+    async function openBarcodeManagerModal() {
+        try {
+            await loadBarcodes();
+        } catch (err) {
+            showToast(err.message, 'err');
+            return;
+        }
+        openModal({
+            title: 'Upravljanje črtnih kod',
+            subtitle: 'Povezava črtnih kod z artikli je sinhronizirana z aplikacijo Android',
+            bodyHtml: `
+                <form id="bcMgrForm" class="card" style="padding:12px;">
+                    <div class="form-grid-2">
+                        <div class="field">
+                            <label for="bmCode">Črtna koda</label>
+                            <div class="row-gap">
+                                <input id="bmCode" type="text" required placeholder="Vpiši ali skeniraj..." style="flex:1">
+                                <button type="button" class="btn btn-primary btn-sm" id="btnBmScan">📷</button>
+                            </div>
+                        </div>
+                        <div class="field">
+                            <label for="bmSku">Artikel (SKU)</label>
+                            <select id="bmSku" required>
+                                ${state.items.map((it) => `<option value="${esc(it.sku)}">${esc(it.sku)} — ${esc(it.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <div class="row-gap">
+                        <input id="bmBoxNum" type="number" min="1" value="1" style="max-width:90px" title="Škatla">
+                        <input id="bmLabel" type="text" placeholder="Opomba (npr. Škatla 1/2 EAN)" style="flex:1">
+                        <button type="submit" class="btn btn-success btn-sm" ${state.items.length === 0 ? 'disabled' : ''}>Poveži</button>
+                    </div>
+                </form>
+                <div class="table-wrap" style="max-height:340px;overflow-y:auto;">
+                    <table>
+                        <thead><tr><th>Črtna koda</th><th>Artikel</th><th>Šk.</th><th></th></tr></thead>
+                        <tbody id="bmTableBody">
+                            ${state.barcodes.length === 0
+                                ? '<tr><td colspan="4" class="muted">Še ni povezanih črtnih kod.</td></tr>'
+                                : state.barcodes.map((b) => `
+                                    <tr>
+                                        <td><span class="barcode-pill">${esc(b.barcode)}</span>${b.label ? `<div class="muted">${esc(b.label)}</div>` : ''}</td>
+                                        <td><span class="sku-code">${esc(b.sku)}</span><br><span class="muted">${esc(b.articleName || '—')}</span></td>
+                                        <td>${b.boxNum}/${b.boxTotal || 1}</td>
+                                        <td><button type="button" class="btn btn-danger btn-sm" data-unpair="${esc(b.barcode)}">Odveži</button></td>
+                                    </tr>
+                                `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `,
+            onMount: () => {
+                document.getElementById('btnBmScan')?.addEventListener('click', () => {
+                    openCameraScanner({
+                        title: 'Skeniraj črtno kodo za parjenje',
+                        continuous: false,
+                        onDetected: (code) => {
+                            const inp = document.getElementById('bmCode');
+                            if (inp) {
+                                inp.value = code;
+                                inp.focus();
+                            }
+                        },
+                    });
+                });
+                document.getElementById('bcMgrForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const barcode = document.getElementById('bmCode').value.trim();
+                    const sku = document.getElementById('bmSku').value;
+                    if (!barcode || !sku) return;
+                    try {
+                        await api('barcode_pair', {
+                            method: 'POST',
+                            body: {
+                                barcode,
+                                sku,
+                                boxNum: parseInt(document.getElementById('bmBoxNum').value, 10) || 1,
+                                label: document.getElementById('bmLabel').value.trim(),
+                            },
+                        });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast(`Povezano: ${barcode} → ${sku}`);
+                        renderTabContent();
+                        openBarcodeManagerModal();
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+                document.getElementById('bmTableBody')?.addEventListener('click', async (e) => {
+                    const btn = e.target.closest('button[data-unpair]');
+                    if (!btn) return;
+                    try {
+                        await api('barcode_unpair', { method: 'POST', body: { barcode: btn.dataset.unpair } });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast('Črtna koda odstranjena.');
+                        renderTabContent();
+                        openBarcodeManagerModal();
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+            },
+        });
+    }
+
+    function openArticleDetailModal(sku) {
+        const it = state.items.find((i) => i.sku === sku);
+        if (!it) {
+            showToast(`Artikel ${sku} ni bil najden.`, 'err');
+            return;
+        }
+        state.activeDetailSku = sku;
+        const isAdmin = state.user?.role === 'admin';
+        const locs = collectLocationsForItem(it);
+        const barcodes = it.barcodes || [];
+
+        openModal({
+            title: `${it.sku} · ${it.name}`,
+            subtitle: `${it.category} · ${it.boxTotal} šk. v kompletu · Celotnih kompletov: ${it.completeSets}`,
+            bodyHtml: `
+                <div class="row-gap" style="justify-content:space-between;margin-bottom:12px;">
+                    <div class="row-gap">
+                        <span class="pill ${it.completeSets > 0 ? 'ok' : 'danger'}">Kompletov: ${it.completeSets}</span>
+                        ${it.hasIncomplete ? '<span class="pill warn">Nepopoln komplet</span>' : ''}
+                        ${it.isLowStock ? `<span class="pill danger">Nizka (min ${it.minQuantity})</span>` : ''}
+                    </div>
+                    <div class="row-gap">
+                        <button type="button" class="btn btn-sm" id="btnDetEdit">Uredi artikel</button>
+                        ${isAdmin ? '<button type="button" class="btn btn-danger btn-sm" id="btnDetDelete">Izbriši</button>' : ''}
+                    </div>
+                </div>
+
+                <h4 style="margin:10px 0 6px;">Zaloga po škatlah in policah</h4>
+                <div class="table-wrap" style="margin-bottom:12px;">
+                    <table>
+                        <thead><tr><th>Šk.</th><th>Polica</th><th>Količina</th><th>Akcije</th></tr></thead>
+                        <tbody id="detStockTbody">
+                            ${locs.length === 0
+                                ? '<tr><td colspan="4" class="muted">Ni lokacij zaloge. Dodaj spodaj.</td></tr>'
+                                : locs.map((l) => `
+                                    <tr>
+                                        <td><strong>${l.boxNum}/${it.boxTotal}</strong></td>
+                                        <td><strong>${esc(l.shelf)}</strong><div class="muted">${esc(warehouseLabel(l.warehouse))}</div></td>
+                                        <td><strong>${l.count}</strong></td>
+                                        <td>
+                                            <div class="row-gap">
+                                                <button type="button" class="btn btn-sm" data-sadj="-1" data-sid="${esc(l.stockId)}" ${l.count <= 0 ? 'disabled' : ''}>−1</button>
+                                                <button type="button" class="btn btn-sm btn-success" data-sadj="1" data-sid="${esc(l.stockId)}">+1</button>
+                                                <button type="button" class="btn btn-sm" data-smove="${esc(l.stockId)}" ${l.count <= 0 ? 'disabled' : ''}>Premakni</button>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+
+                <form id="detAddStockForm" class="card" style="padding:10px;margin-bottom:12px;">
+                    <div class="muted" style="font-weight:700;margin-bottom:6px;">Prevzem / dodaj zalogo na novo ali obstoječo polico</div>
+                    <div class="row-gap">
+                        <input id="detBoxNum" type="number" min="1" max="${it.boxTotal}" value="1" style="max-width:74px;" title="Škatla">
+                        <input id="detShelf" type="text" required placeholder="Polica (npr. Regal B-02)" style="flex:1;min-width:140px;">
+                        <input id="detDelta" type="number" min="1" value="1" style="max-width:84px;" title="Količina +">
+                        <button type="submit" class="btn btn-primary btn-sm">+ Prevzemi</button>
+                    </div>
+                </form>
+
+                <div id="detMovePanel" class="card" style="padding:10px;margin-bottom:12px;" hidden>
+                    <form id="detMoveForm">
+                        <div class="muted" style="font-weight:700;margin-bottom:6px;" id="detMoveTitle">Premik na drugo polico</div>
+                        <input type="hidden" id="detMoveFromId">
+                        <div class="row-gap">
+                            <input id="detMoveToShelf" type="text" required placeholder="Ciljna polica (npr. Prodajne police)" style="flex:1;min-width:150px;">
+                            <input id="detMoveQty" type="number" min="1" value="1" style="max-width:84px;">
+                            <button type="submit" class="btn btn-primary btn-sm">Premakni</button>
+                            <button type="button" class="btn btn-sm" id="btnCancelMove">✕</button>
+                        </div>
+                    </form>
+                </div>
+
+                <h4 style="margin:12px 0 6px;">🔗 Povezane črtne kode (${barcodes.length})</h4>
+                <div class="row-gap" style="margin-bottom:8px;">
+                    ${barcodes.length === 0
+                        ? '<span class="muted">Nobena črtna koda še ni povezana s tem izdelkom.</span>'
+                        : barcodes.map((b) => `
+                            <span class="barcode-pill">
+                                ${esc(b.barcode)} (Šk.${b.boxNum}${b.label ? ` · ${esc(b.label)}` : ''})
+                                <button type="button" class="btn btn-sm" style="padding:1px 6px;" data-det-unpair="${esc(b.barcode)}" title="Odstrani povezavo">✕</button>
+                            </span>
+                        `).join('')}
+                </div>
+                <form id="detPairBcForm" class="row-gap">
+                    <input id="detBcVal" type="text" required placeholder="Črtna koda za povezavo..." style="flex:1;min-width:160px;">
+                    <button type="button" class="btn btn-primary btn-sm" id="btnDetScanBc">📷 Skeniraj</button>
+                    <input id="detBcBox" type="number" min="1" max="${it.boxTotal}" value="1" style="max-width:74px;" title="Škatla">
+                    <button type="submit" class="btn btn-success btn-sm">Poveži</button>
+                </form>
+            `,
+            onMount: () => {
+                document.getElementById('btnDetEdit')?.addEventListener('click', () => openArticleEditModal(it));
+                document.getElementById('btnDetDelete')?.addEventListener('click', () => {
+                    openConfirmModal({
+                        title: `Izbrišem ${it.sku}?`,
+                        message: `Artikel "${it.name}", vse njegove lokacije zalog in črtne kode bodo trajno izbrisani.`,
+                        confirmLabel: 'Trajno izbriši',
+                        danger: true,
+                        onConfirm: async () => {
+                            await api('article_delete', { method: 'POST', body: { sku: it.sku } });
+                            await refreshActiveData();
+                            updateTopBarMeta();
+                            showToast(`Artikel ${it.sku} izbrisan.`);
+                            renderTabContent();
+                        },
+                    });
+                });
+
+                document.getElementById('detStockTbody')?.addEventListener('click', async (e) => {
+                    const adjBtn = e.target.closest('button[data-sadj]');
+                    if (adjBtn) {
+                        try {
+                            await api('stock_adjust', {
+                                method: 'POST',
+                                body: { stockId: adjBtn.dataset.sid, delta: Number(adjBtn.dataset.sadj) },
+                            });
+                            await refreshActiveData();
+                            updateTopBarMeta();
+                            renderTabContent();
+                            openArticleDetailModal(it.sku);
+                        } catch (err) {
+                            showToast(err.message, 'err');
+                        }
+                        return;
+                    }
+                    const mvBtn = e.target.closest('button[data-smove]');
+                    if (mvBtn) {
+                        const loc = locs.find((l) => l.stockId === mvBtn.dataset.smove);
+                        if (!loc) return;
+                        document.getElementById('detMovePanel').hidden = false;
+                        document.getElementById('detMoveFromId').value = loc.stockId;
+                        document.getElementById('detMoveQty').max = String(loc.count);
+                        document.getElementById('detMoveQty').value = '1';
+                        document.getElementById('detMoveTitle').textContent = `Premik iz ${loc.shelf} (Šk.${loc.boxNum}, na voljo ${loc.count})`;
+                        document.getElementById('detMoveToShelf')?.focus();
+                    }
+                });
+
+                document.getElementById('btnCancelMove')?.addEventListener('click', () => {
+                    document.getElementById('detMovePanel').hidden = true;
+                });
+
+                document.getElementById('detMoveForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    try {
+                        await api('stock_move', {
+                            method: 'POST',
+                            body: {
+                                fromStockId: document.getElementById('detMoveFromId').value,
+                                toShelf: document.getElementById('detMoveToShelf').value.trim(),
+                                qty: Math.max(1, parseInt(document.getElementById('detMoveQty').value, 10) || 1),
+                            },
+                        });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast('Zaloga premaknjena.');
+                        renderTabContent();
+                        openArticleDetailModal(it.sku);
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+
+                document.getElementById('detAddStockForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    try {
+                        await api('stock_adjust', {
+                            method: 'POST',
+                            body: {
+                                sku: it.sku,
+                                boxNum: parseInt(document.getElementById('detBoxNum').value, 10) || 1,
+                                shelf: document.getElementById('detShelf').value.trim(),
+                                delta: Math.max(1, parseInt(document.getElementById('detDelta').value, 10) || 1),
+                            },
+                        });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast('Zaloga dodana.');
+                        renderTabContent();
+                        openArticleDetailModal(it.sku);
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+
+                document.getElementById('btnDetScanBc')?.addEventListener('click', () => {
+                    openCameraScanner({
+                        title: `Poveži črtno kodo za ${it.sku}`,
+                        continuous: false,
+                        onDetected: async (code) => {
+                            try {
+                                await api('barcode_pair', {
+                                    method: 'POST',
+                                    body: {
+                                        barcode: code,
+                                        sku: it.sku,
+                                        boxNum: parseInt(document.getElementById('detBcBox')?.value, 10) || 1,
+                                    },
+                                });
+                                await refreshActiveData();
+                                updateTopBarMeta();
+                                showToast(`Koda ${code} povezana z ${it.sku}.`);
+                                renderTabContent();
+                                openArticleDetailModal(it.sku);
+                            } catch (err) {
+                                showToast(err.message, 'err');
+                            }
+                        },
+                    });
+                });
+
+                document.getElementById('detPairBcForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const code = document.getElementById('detBcVal').value.trim();
+                    if (!code) return;
+                    try {
+                        await api('barcode_pair', {
+                            method: 'POST',
+                            body: {
+                                barcode: code,
+                                sku: it.sku,
+                                boxNum: parseInt(document.getElementById('detBcBox').value, 10) || 1,
+                            },
+                        });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast(`Koda ${code} povezana z ${it.sku}.`);
+                        renderTabContent();
+                        openArticleDetailModal(it.sku);
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+
+                modalHost.querySelectorAll('[data-det-unpair]').forEach((btn) => {
+                    btn.addEventListener('click', async () => {
+                        try {
+                            await api('barcode_unpair', { method: 'POST', body: { barcode: btn.dataset.detUnpair } });
+                            await refreshActiveData();
+                            updateTopBarMeta();
+                            showToast('Povezava črtne kode odstranjena.');
+                            renderTabContent();
+                            openArticleDetailModal(it.sku);
+                        } catch (err) {
+                            showToast(err.message, 'err');
+                        }
+                    });
+                });
+            },
+        });
+    }
+
+    // --- TAB 4: ZALOGA ---
+    function getFilteredInventory() {
+        const q = state.invQuery.trim().toLowerCase();
+        return state.items.filter((it) => {
+            if (state.invChipFilter === 'low' && !it.isLowStock) return false;
+            if (state.invChipFilter === 'incomplete' && !it.hasIncomplete) return false;
+            if (state.invWhFilter !== 'all') {
+                const hasInWh = (it.breakdown || []).some((b) => (b.locations || []).some((l) => l.warehouse === state.invWhFilter && l.count > 0));
+                if (!hasInWh) return false;
+            }
+            return itemMatchesQuery(it, q);
+        });
+    }
+
+    function renderInventoryRowsOnly() {
+        const tbody = document.getElementById('invTableBody');
+        if (!tbody) return;
+        const filtered = getFilteredInventory();
+        if (filtered.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="6" class="muted">Ni artiklov za ta filter.</td></tr>`;
+            return;
+        }
+        tbody.innerHTML = filtered.map((it) => {
+            const locSummary = (it.breakdown || []).map((b) => {
+                const txt = (b.locations || []).filter((l) => l.count > 0).map((l) => `${l.name}: ${l.count}`).join(', ');
+                return it.boxTotal > 1 ? `Šk.${b.boxNum}: ${txt || '0'}` : (txt || '—');
+            }).join(' · ');
+            const bcBadges = (it.barcodes || []).slice(0, 2).map((b) => `<span class="barcode-pill">${esc(b.barcode)}</span>`).join(' ');
+            const bcMore = (it.barcodes || []).length > 2 ? `<span class="muted">+${it.barcodes.length - 2}</span>` : '';
+            return `
+                <tr>
+                    <td>
+                        <div class="sku-code">${esc(it.sku)}</div>
+                        <div style="margin-top:2px;">${bcBadges} ${bcMore}</div>
+                    </td>
+                    <td>
+                        <strong>${esc(it.name)}</strong>
+                        <div class="muted">${esc(it.category)} · ${it.boxTotal} šk.</div>
+                    </td>
+                    <td>
+                        <span class="pill ${it.completeSets > 0 ? 'ok' : 'danger'}">${it.completeSets}</span>
+                        ${it.hasIncomplete ? ' <span class="pill warn">Nepopoln</span>' : ''}
+                        ${it.isLowStock ? ` <span class="pill danger">Min ${it.minQuantity}</span>` : ''}
+                    </td>
+                    <td><strong>${esc(it.primaryShelf || '—')}</strong></td>
+                    <td class="muted">${esc(locSummary || '—')}</td>
+                    <td>
+                        <button type="button" class="btn btn-sm" data-open-art="${esc(it.sku)}">Podrobnosti</button>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+    }
+
     function exportInventoryCsv(rows) {
         const lines = ['"SKU";"Naziv";"Kategorija";"Škatle";"Popolni kompleti";"Glavni regal";"Prodajalna";"Zgornje";"Spodnje"'];
         for (const it of rows) {
-            lines.push(`"${it.sku}";"${it.name.replace(/"/g, '""')}";"${it.category}";${it.boxTotal};${it.completeSets};"${it.primaryShelf.replace(/"/g, '""')}";${it.storeQuantity};${it.zgornjeQuantity};${it.spodnjeQuantity}`);
+            lines.push(`"${it.sku}";"${it.name.replace(/"/g, '""')}";"${it.category}";${it.boxTotal};${it.completeSets};"${(it.primaryShelf || '').replace(/"/g, '""')}";${it.storeQuantity};${it.zgornjeQuantity};${it.spodnjeQuantity}`);
         }
         const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
         const a = document.createElement('a');
@@ -957,254 +2186,530 @@
     }
 
     function renderZalogaTab(container) {
-        const q = state.invQuery.trim().toLowerCase();
-        const filtered = state.items.filter((it) => {
-            if (state.invLowOnly && !it.isLowStock) return false;
-            if (state.invWhFilter !== 'all') {
-                const hasInWh = (it.breakdown || []).some((b) => (b.locations || []).some((l) => l.warehouse === state.invWhFilter && l.count > 0));
-                if (!hasInWh) return false;
-            }
-            if (q && !it.sku.toLowerCase().includes(q) && !it.name.toLowerCase().includes(q) && !(it.primaryShelf || '').toLowerCase().includes(q)) return false;
-            return true;
-        });
-
-        const totalUnits = state.items.reduce((acc, i) => acc + (i.completeSets || 0), 0);
         const lowCount = state.items.filter((i) => i.isLowStock).length;
+        const incCount = state.items.filter((i) => i.hasIncomplete).length;
 
         container.innerHTML = `
-            <div class="kpi-grid">
-                <div class="kpi-tile"><div class="kpi-val">${state.items.length}</div><div class="kpi-lbl">Artiklov</div></div>
-                <div class="kpi-tile"><div class="kpi-val" style="color:var(--success);">${totalUnits}</div><div class="kpi-lbl">Skupaj kompletov</div></div>
-                <div class="kpi-tile"><div class="kpi-val" style="color:var(--danger);">${lowCount}</div><div class="kpi-lbl">Nizka zaloga</div></div>
-            </div>
             <div class="card">
                 <div class="card-head">
-                    <h2 class="card-title">Pregled zaloge po lokacijah</h2>
-                    <button type="button" class="btn btn-sm" id="btnInvCsv">Izvoz CSV (Excel)</button>
+                    <h2 class="card-title">Pregled zaloge (${state.items.length} artiklov)</h2>
+                    <div class="row-gap">
+                        <button type="button" class="btn btn-primary btn-sm" id="btnInvAddNew">+ Nov artikel</button>
+                        <button type="button" class="btn btn-sm" id="btnInvBarcodes">🔗 Črtne kode</button>
+                        <button type="button" class="btn btn-sm" id="btnInvScan">📷 Skeniraj</button>
+                        <button type="button" class="btn btn-sm" id="btnInvCsv">Izvoz CSV</button>
+                    </div>
                 </div>
                 <div class="field">
-                    <input id="invSearchInput" type="text" value="${esc(state.invQuery)}" placeholder="Išči šifro (SKU), naziv ali regal...">
+                    <input id="invSearchInput" type="text" value="${esc(state.invQuery)}" placeholder="Išči šifro (SKU), naziv, regal ali črtno kodo...">
                 </div>
-                <div class="chips">
-                    <button type="button" class="chip ${!state.invLowOnly && state.invWhFilter === 'all' ? 'active' : ''}" data-inv-wh="all">Vse lokacije</button>
-                    <button type="button" class="chip ${state.invLowOnly ? 'active' : ''}" id="btnInvLow">Nizka zaloga (${lowCount})</button>
+                <div class="chips" id="invChipsHost">
+                    <button type="button" class="chip ${state.invChipFilter === 'all' && state.invWhFilter === 'all' ? 'active' : ''}" data-inv-chip="all" data-inv-wh="all">Vse lokacije</button>
+                    <button type="button" class="chip ${state.invChipFilter === 'low' ? 'active' : ''}" data-inv-chip="low">Nizka zaloga (${lowCount})</button>
+                    <button type="button" class="chip ${state.invChipFilter === 'incomplete' ? 'active' : ''}" data-inv-chip="incomplete">Nepopolni (${incCount})</button>
                     ${state.warehouses.map((w) => `<button type="button" class="chip ${state.invWhFilter === w.id ? 'active' : ''}" data-inv-wh="${esc(w.id)}">${esc(w.name)}</button>`).join('')}
                 </div>
                 <div class="table-wrap">
                     <table>
                         <thead>
-                            <tr>
-                                <th>Šifra / Artikel</th>
-                                <th>Kompleti</th>
-                                <th>Razčlenitev po škatlah in policah</th>
-                            </tr>
+                            <tr><th>SKU / Kode</th><th>Artikel</th><th>Kompleti</th><th>Glavni regal</th><th>Lokacije</th><th></th></tr>
                         </thead>
-                        <tbody>
-                            ${filtered.length === 0
-                                ? `<tr><td colspan="3" class="muted">Ni artiklov za prikaz.</td></tr>`
-                                : filtered.map((it) => `
-                                    <tr>
-                                        <td>
-                                            <div class="sku-code">${esc(it.sku)}</div>
-                                            <div><strong>${esc(it.name)}</strong></div>
-                                            <div class="muted">${esc(it.category)} · Glavni regal: ${esc(it.primaryShelf)}</div>
-                                        </td>
-                                        <td>
-                                            <span class="pill ${it.completeSets > 0 ? 'ok' : 'danger'}">${it.completeSets} ${esc(it.unit)}</span>
-                                            ${it.hasIncomplete ? `<div class="muted" style="color:var(--warning); margin-top:4px;">Nepopolno: ${esc(it.missingSummary)}</div>` : ''}
-                                        </td>
-                                        <td>
-                                            ${(it.breakdown || []).map((b) => `
-                                                <div class="muted" style="margin-bottom:2px;">
-                                                    <strong>Šk.${b.boxNum}/${b.boxTotal}:</strong> ${b.count} kos (${esc(b.location)})
-                                                </div>
-                                            `).join('')}
-                                        </td>
-                                    </tr>
-                                `).join('')}
-                        </tbody>
+                        <tbody id="invTableBody"></tbody>
                     </table>
                 </div>
             </div>
         `;
 
-        const inp = document.getElementById('invSearchInput');
-        inp.addEventListener('input', () => {
-            state.invQuery = inp.value;
-            renderTabContent();
-            const again = document.getElementById('invSearchInput');
-            if (again) {
-                again.focus();
-                again.setSelectionRange(again.value.length, again.value.length);
-            }
+        renderInventoryRowsOnly();
+
+        const invInp = document.getElementById('invSearchInput');
+        invInp?.addEventListener('input', () => {
+            state.invQuery = invInp.value;
+            renderInventoryRowsOnly();
         });
-        container.querySelectorAll('[data-inv-wh]').forEach((ch) => {
-            ch.addEventListener('click', () => {
-                state.invWhFilter = ch.dataset.invWh;
-                state.invLowOnly = false;
+
+        document.getElementById('btnInvAddNew')?.addEventListener('click', () => openArticleEditModal(null));
+        document.getElementById('btnInvBarcodes')?.addEventListener('click', () => openBarcodeManagerModal());
+        document.getElementById('btnInvCsv')?.addEventListener('click', () => exportInventoryCsv(getFilteredInventory()));
+        document.getElementById('btnInvScan')?.addEventListener('click', () => {
+            openCameraScanner({
+                title: 'Skeniraj kodo izdelka',
+                continuous: false,
+                onDetected: (code) => {
+                    const hit = findItemByCodeOrQuery(code);
+                    if (hit) {
+                        openArticleDetailModal(hit.item.sku);
+                    } else {
+                        openPairUnknownBarcodeModal(code);
+                    }
+                },
+            });
+        });
+
+        document.getElementById('invChipsHost')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('button.chip');
+            if (!btn) return;
+            if (btn.dataset.invChip === 'all') {
+                state.invChipFilter = 'all';
+                state.invWhFilter = 'all';
+            } else if (btn.dataset.invChip) {
+                state.invChipFilter = state.invChipFilter === btn.dataset.invChip ? 'all' : btn.dataset.invChip;
+            } else if (btn.dataset.invWh) {
+                state.invWhFilter = state.invWhFilter === btn.dataset.invWh ? 'all' : btn.dataset.invWh;
+            }
+            renderTabContent();
+        });
+
+        document.getElementById('invTableBody')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-open-art]');
+            if (btn) openArticleDetailModal(btn.dataset.openArt);
+        });
+    }
+
+    // --- TAB 5: POLICE & ŠKATLE ---
+    function renderPoliceTab(container) {
+        const pending = state.replenishments.filter((r) => r.status === 'pending');
+        const completed = state.replenishments.filter((r) => r.status === 'completed');
+        const isAdmin = state.user?.role === 'admin';
+
+        let subHtml = '';
+        if (state.policeSubTab === 'replenish') {
+            subHtml = `
+                <div class="grid-2">
+                    <div class="card">
+                        <div class="card-head">
+                            <h2 class="card-title">Seznam za dopolnitev polic (${pending.length} čakajočih)</h2>
+                            ${completed.length > 0 ? `<button type="button" class="btn btn-sm" id="btnRepClearDone">Počisti zaključene (${completed.length})</button>` : ''}
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead><tr><th>Artikel</th><th>Ciljna polica</th><th>Izvor</th><th>Kol.</th><th>Status</th></tr></thead>
+                                <tbody id="repTbody">
+                                    ${state.replenishments.length === 0
+                                        ? '<tr><td colspan="5" class="muted">Seznam za dopolnitev je prazen.</td></tr>'
+                                        : state.replenishments.map((r) => `
+                                            <tr>
+                                                <td><span class="sku-code">${esc(r.sku)}</span><br>${esc(r.name)}</td>
+                                                <td><strong>${esc(r.targetShelf)}</strong></td>
+                                                <td class="muted">${esc(r.sourceLocation)}</td>
+                                                <td><strong>${r.neededQty}</strong></td>
+                                                <td>
+                                                    ${r.status === 'pending'
+                                                        ? `<button type="button" class="btn btn-success btn-sm" data-rep-done="${r.id}">✓ Dopolnjeno</button>`
+                                                        : '<span class="pill ok">Zaključeno</span>'}
+                                                </td>
+                                            </tr>
+                                        `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <h2 class="card-title" style="margin-bottom:12px;">Dodaj zahtevo za dopolnitev</h2>
+                        <form id="repAddForm">
+                            <div class="field">
+                                <label for="repSku">Šifra (SKU) ali črtna koda</label>
+                                <div class="row-gap">
+                                    <input id="repSku" type="text" required placeholder="Vpiši SKU ali skeniraj..." style="flex:1">
+                                    <button type="button" class="btn btn-primary btn-sm" id="btnRepScan">📷</button>
+                                </div>
+                            </div>
+                            <div class="form-grid-2">
+                                <div class="field">
+                                    <label for="repQty">Potrebna količina</label>
+                                    <input id="repQty" type="number" min="1" value="1">
+                                </div>
+                                <div class="field">
+                                    <label for="repShelf">Ciljna polica</label>
+                                    <input id="repShelf" type="text" value="Prodajne police">
+                                </div>
+                            </div>
+                            <button type="submit" class="btn btn-primary" style="width:100%;">Dodaj na dopolnitev</button>
+                        </form>
+                    </div>
+                </div>
+            `;
+        } else if (state.policeSubTab === 'mixed') {
+            subHtml = `
+                <div class="card">
+                    <div class="card-head">
+                        <h2 class="card-title">Mešane škatle (${state.mixedBoxes.length})</h2>
+                    </div>
+                    ${state.mixedBoxes.length === 0
+                        ? '<p class="muted">Trenutno ni evidentiranih mešanih škatel.</p>'
+                        : `
+                            <div class="table-wrap">
+                                <table>
+                                    <thead><tr><th>Škatla</th><th>Polica / Skladišče</th><th>Vsebina</th><th>Opomba</th></tr></thead>
+                                    <tbody>
+                                        ${state.mixedBoxes.map((mb) => `
+                                            <tr>
+                                                <td><strong>#${esc(mb.boxNumber)}</strong><div class="muted">${esc(mb.boxId)}</div></td>
+                                                <td><strong>${esc(mb.shelf)}</strong><div class="muted">${esc(warehouseLabel(mb.warehouse))}</div></td>
+                                                <td>
+                                                    ${(mb.items || []).map((x) => `<div><span class="sku-code">${esc(x.sku)}</span> ${esc(x.itemName || x.name || '')} (<strong>${x.qty ?? x.count ?? 0}</strong>)</div>`).join('') || `${mb.totalItems} kosov`}
+                                                </td>
+                                                <td class="muted">${esc(mb.notes || '—')}</td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                </div>
+            `;
+        } else {
+            subHtml = `
+                <div class="grid-2">
+                    <div class="card">
+                        <h2 class="card-title" style="margin-bottom:12px;">Skladišča in cone (${state.warehouses.length})</h2>
+                        <div class="table-wrap">
+                            <table>
+                                <thead><tr><th>ID</th><th>Naziv</th><th>Tip</th></tr></thead>
+                                <tbody>
+                                    ${state.warehouses.map((w) => `
+                                        <tr>
+                                            <td class="sku-code">${esc(w.id)}</td>
+                                            <td><strong>${esc(w.name)}</strong></td>
+                                            <td><span class="pill ${w.isStore ? 'info' : 'ok'}">${w.isStore ? 'Prodajalna' : 'Skladišče'}</span></td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    ${isAdmin ? `
+                        <div class="card">
+                            <h2 class="card-title" style="margin-bottom:12px;">Dodaj novo skladišče</h2>
+                            <form id="whAddForm">
+                                <div class="field">
+                                    <label for="whName">Naziv skladišča</label>
+                                    <input id="whName" type="text" required placeholder="npr. Zunanji šotor">
+                                </div>
+                                <div class="form-grid-2">
+                                    <div class="field">
+                                        <label for="whId">Kratki ID (opcijsko)</label>
+                                        <input id="whId" type="text" placeholder="npr. sotor">
+                                    </div>
+                                    <div class="field">
+                                        <label for="whColor">Barva</label>
+                                        <input id="whColor" type="text" value="#38bdf8" pattern="^#[0-9A-Fa-f]{6}$">
+                                    </div>
+                                </div>
+                                <label class="row-gap muted" style="margin-bottom:12px;cursor:pointer;">
+                                    <input type="checkbox" id="whIsStore" style="width:auto;"> Označi kot prodajno polico (Prodajalna)
+                                </label>
+                                <button type="submit" class="btn btn-primary">Dodaj skladišče</button>
+                            </form>
+                        </div>
+                    ` : ''}
+                </div>
+            `;
+        }
+
+        container.innerHTML = `
+            <div class="subtabs">
+                <button type="button" class="tab-btn ${state.policeSubTab === 'replenish' ? 'active' : ''}" data-psub="replenish">Dopolnitev polic (${pending.length})</button>
+                <button type="button" class="tab-btn ${state.policeSubTab === 'mixed' ? 'active' : ''}" data-psub="mixed">Mešane škatle (${state.mixedBoxes.length})</button>
+                <button type="button" class="tab-btn ${state.policeSubTab === 'warehouses' ? 'active' : ''}" data-psub="warehouses">Skladišča (${state.warehouses.length})</button>
+            </div>
+            ${subHtml}
+        `;
+
+        container.querySelectorAll('[data-psub]').forEach((b) => {
+            b.addEventListener('click', () => {
+                state.policeSubTab = b.dataset.psub;
                 renderTabContent();
             });
         });
-        document.getElementById('btnInvLow')?.addEventListener('click', () => {
-            state.invLowOnly = !state.invLowOnly;
-            renderTabContent();
+
+        document.getElementById('btnRepScan')?.addEventListener('click', () => {
+            openCameraScanner({
+                title: 'Skeniraj kodo za dopolnitev police',
+                continuous: false,
+                onDetected: (code) => {
+                    const inp = document.getElementById('repSku');
+                    if (inp) inp.value = code;
+                },
+            });
         });
-        document.getElementById('btnInvCsv')?.addEventListener('click', () => exportInventoryCsv(filtered));
+
+        document.getElementById('repAddForm')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                await api('replenishment_add', {
+                    method: 'POST',
+                    body: {
+                        sku: document.getElementById('repSku').value.trim(),
+                        neededQty: parseInt(document.getElementById('repQty').value, 10) || 1,
+                        targetShelf: document.getElementById('repShelf').value.trim() || 'Prodajne police',
+                    },
+                });
+                await loadPoliceData();
+                updateTopBarMeta();
+                showToast('Zahteva za dopolnitev dodana.');
+                renderTabContent();
+            } catch (err) {
+                showToast(err.message, 'err');
+            }
+        });
+
+        document.getElementById('repTbody')?.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-rep-done]');
+            if (!btn) return;
+            try {
+                await api('replenishment_complete', { method: 'POST', body: { id: Number(btn.dataset.repDone) } });
+                await loadPoliceData();
+                updateTopBarMeta();
+                showToast('Dopolnitev označena kot zaključena.');
+                renderTabContent();
+            } catch (err) {
+                showToast(err.message, 'err');
+            }
+        });
+
+        document.getElementById('btnRepClearDone')?.addEventListener('click', async () => {
+            try {
+                await api('replenishment_clear', { method: 'POST', body: {} });
+                await loadPoliceData();
+                showToast('Zaključene zahteve počiščene.');
+                renderTabContent();
+            } catch (err) {
+                showToast(err.message, 'err');
+            }
+        });
+
+        document.getElementById('whAddForm')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                await api('warehouse_add', {
+                    method: 'POST',
+                    body: {
+                        name: document.getElementById('whName').value.trim(),
+                        id: document.getElementById('whId').value.trim(),
+                        colorHex: document.getElementById('whColor').value.trim(),
+                        isStore: document.getElementById('whIsStore').checked,
+                    },
+                });
+                await loadInventory();
+                updateTopBarMeta();
+                showToast('Novo skladišče dodano.');
+                renderTabContent();
+            } catch (err) {
+                showToast(err.message, 'err');
+            }
+        });
     }
 
-    // --- RENDER: TAB 4 - PREMIKI ---
+    // --- TAB 6: PREMIKI ---
+    function exportLogsCsv() {
+        const lines = ['"Čas";"Tip";"SKU";"Artikel";"Sprememba";"Preostalo";"Polica";"Opomba";"Uporabnik"'];
+        for (const l of state.logs) {
+            lines.push(`"${l.timestamp}";"${l.changeType}";"${l.sku}";"${(l.itemName || '').replace(/"/g, '""')}";${l.changeAmount};${l.resultingQty};"${(l.shelf || '').replace(/"/g, '""')}";"${(l.note || '').replace(/"/g, '""')}";"${l.userName || l.deviceId || ''}"`);
+        }
+        const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `premiki-skladisce-${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+    }
+
+    function renderPremikiRowsOnly() {
+        const tbody = document.getElementById('logsTableBody');
+        if (!tbody) return;
+        const q = state.logsQuery.trim().toLowerCase();
+        const rows = state.logs.filter((l) => {
+            if (state.logsType !== 'all' && l.changeType !== state.logsType) return false;
+            if (!q) return true;
+            return l.sku.toLowerCase().includes(q) || (l.itemName || '').toLowerCase().includes(q) || (l.note || '').toLowerCase().includes(q) || (l.shelf || '').toLowerCase().includes(q);
+        });
+        if (rows.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="6" class="muted">Ni zabeleženih premikov.</td></tr>`;
+            return;
+        }
+        tbody.innerHTML = rows.map((l) => {
+            const delta = Number(l.changeAmount || 0);
+            const sign = delta > 0 ? `+${delta}` : String(delta);
+            const kindClass = l.changeType === 'out' || l.changeType === 'delete' ? 'danger' : (l.changeType === 'adjust' ? 'warn' : 'ok');
+            return `
+                <tr>
+                    <td class="muted">${esc(fmtDateTime(l.timestamp))}</td>
+                    <td><span class="pill ${kindClass}">${esc(l.changeType)}</span></td>
+                    <td><div class="sku-code">${esc(l.sku)}</div><div>${esc(l.itemName)}</div></td>
+                    <td><strong>${esc(sign)}</strong> → ${l.resultingQty}</td>
+                    <td>${esc(l.note)}${l.shelf ? ` <span class="muted">(${esc(l.shelf)})</span>` : ''}</td>
+                    <td class="muted">${esc(l.userName || l.deviceId || '—')}</td>
+                </tr>
+            `;
+        }).join('');
+    }
+
     function renderPremikiTab(container) {
         container.innerHTML = `
             <div class="card">
                 <div class="card-head">
-                    <div>
-                        <h2 class="card-title">Dnevnik premikov in revizijska sled</h2>
-                        <div class="muted">Prikaz mobilnih (DEV-...) in spletnih (WEB:...) sprememb</div>
+                    <h2 class="card-title">Dnevnik premikov</h2>
+                    <div class="row-gap">
+                        <button type="button" class="btn btn-sm" id="btnLogsCsv">Izvoz CSV</button>
+                        <button type="button" class="btn btn-sm" id="btnReloadLogs">Osveži</button>
                     </div>
-                    <button type="button" class="btn btn-sm" id="btnReloadLogs">Osveži</button>
                 </div>
-                <div class="row-gap" style="margin-bottom:10px;">
-                    <input id="logsSearchInput" type="text" style="flex:1; min-width:220px;" value="${esc(state.logsQuery)}" placeholder="Išči SKU, artikel, opombo, uporabnika...">
-                    <select id="logsTypeSelect" style="width:200px;">
-                        <option value="all" ${state.logsType === 'all' ? 'selected' : ''}>Vsi premiki</option>
-                        <option value="out" ${state.logsType === 'out' ? 'selected' : ''}>Izdaje (out)</option>
-                        <option value="in" ${state.logsType === 'in' ? 'selected' : ''}>Prevzemi (in)</option>
-                        <option value="adjust" ${state.logsType === 'adjust' ? 'selected' : ''}>Inventure (adjust)</option>
-                        <option value="create" ${state.logsType === 'create' ? 'selected' : ''}>Novi vnosi (create)</option>
+                <div class="row-gap" style="margin-bottom:12px;">
+                    <select id="logsTypeSelect" style="max-width:190px;">
+                        <option value="all" ${state.logsType === 'all' ? 'selected' : ''}>Vsi tipi</option>
+                        <option value="out" ${state.logsType === 'out' ? 'selected' : ''}>Izdaja (out)</option>
+                        <option value="in" ${state.logsType === 'in' ? 'selected' : ''}>Prevzem (in)</option>
+                        <option value="adjust" ${state.logsType === 'adjust' ? 'selected' : ''}>Inventura (adjust)</option>
+                        <option value="move" ${state.logsType === 'move' ? 'selected' : ''}>Premik (move)</option>
                     </select>
+                    <input id="logsSearchInput" type="text" value="${esc(state.logsQuery)}" placeholder="Filtriraj po SKU, imenu ali opombi..." style="flex:1;min-width:200px;">
                 </div>
                 <div class="table-wrap">
                     <table>
                         <thead>
-                            <tr>
-                                <th>Čas</th>
-                                <th>Tip</th>
-                                <th>Šifra / Artikel</th>
-                                <th>Sprememba</th>
-                                <th>Opomba</th>
-                                <th>Vir / Uporabnik</th>
-                            </tr>
+                            <tr><th>Čas</th><th>Tip</th><th>Šifra / Artikel</th><th>Sprememba</th><th>Opomba</th><th>Vir / Uporabnik</th></tr>
                         </thead>
-                        <tbody>
-                            ${state.logs.length === 0
-                                ? `<tr><td colspan="6" class="muted">Ni zabeleženih premikov.</td></tr>`
-                                : state.logs.map((l) => {
-                                    const delta = Number(l.changeAmount || 0);
-                                    const sign = delta > 0 ? `+${delta}` : String(delta);
-                                    const kindClass = l.changeType === 'out' ? 'danger' : (l.changeType === 'adjust' ? 'warn' : 'ok');
-                                    return `
-                                        <tr>
-                                            <td class="muted">${esc(fmtDateTime(l.timestamp))}</td>
-                                            <td><span class="pill ${kindClass}">${esc(l.changeType)}</span></td>
-                                            <td>
-                                                <div class="sku-code">${esc(l.sku)}</div>
-                                                <div>${esc(l.itemName)}</div>
-                                            </td>
-                                            <td><strong>${esc(sign)}</strong> → ${l.resultingQty}</td>
-                                            <td>${esc(l.note)}${l.shelf ? ` <span class="muted">(${esc(l.shelf)})</span>` : ''}</td>
-                                            <td class="muted">${esc(l.userName || l.deviceId || '—')}</td>
-                                        </tr>
-                                    `;
-                                }).join('')}
-                        </tbody>
+                        <tbody id="logsTableBody"></tbody>
                     </table>
                 </div>
             </div>
         `;
+        renderPremikiRowsOnly();
 
+        document.getElementById('btnLogsCsv')?.addEventListener('click', exportLogsCsv);
         document.getElementById('btnReloadLogs')?.addEventListener('click', async () => {
             await loadLogs();
-            renderTabContent();
+            renderPremikiRowsOnly();
         });
         document.getElementById('logsTypeSelect')?.addEventListener('change', async (e) => {
             state.logsType = e.target.value;
             await loadLogs();
-            renderTabContent();
+            renderPremikiRowsOnly();
         });
         const lInp = document.getElementById('logsSearchInput');
+        lInp?.addEventListener('input', () => {
+            state.logsQuery = lInp.value;
+            renderPremikiRowsOnly();
+        });
         lInp?.addEventListener('keydown', async (e) => {
             if (e.key === 'Enter') {
-                state.logsQuery = lInp.value;
                 await loadLogs();
-                renderTabContent();
+                renderPremikiRowsOnly();
             }
         });
     }
 
-    // --- RENDER: TAB 5 - UPORABNIKI & SINHRO ---
+    // --- TAB 7: UPORABNIKI & SINHRO ---
+    function openResetPasswordModal(userId, username) {
+        openModal({
+            title: `Ponastavi geslo za ${username}`,
+            small: true,
+            bodyHtml: `
+                <form id="resetPwForm">
+                    <div class="field">
+                        <label for="rpNewPw">Novo geslo (najmanj 8 znakov)</label>
+                        <input id="rpNewPw" type="password" required minlength="8" autocomplete="new-password">
+                    </div>
+                    <div class="field">
+                        <label for="rpNewPw2">Ponovi geslo</label>
+                        <input id="rpNewPw2" type="password" required minlength="8" autocomplete="new-password">
+                    </div>
+                    <div class="row-gap" style="justify-content:flex-end;">
+                        <button type="button" class="btn" id="btnRpCancel">Prekliči</button>
+                        <button type="submit" class="btn btn-primary">Shrani geslo</button>
+                    </div>
+                </form>
+            `,
+            onMount: () => {
+                document.getElementById('btnRpCancel')?.addEventListener('click', closeModal);
+                document.getElementById('rpNewPw')?.focus();
+                document.getElementById('resetPwForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const pw = document.getElementById('rpNewPw').value;
+                    const pw2 = document.getElementById('rpNewPw2').value;
+                    if (pw !== pw2) {
+                        showToast('Gesli se ne ujemata.', 'err');
+                        return;
+                    }
+                    try {
+                        await api('admin_update_user', { method: 'POST', body: { userId, newPassword: pw } });
+                        showToast(`Geslo za ${username} ponastavljeno.`);
+                        closeModal();
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+            },
+        });
+    }
+
     function renderUporabnikiTab(container) {
         const isAdmin = state.user?.role === 'admin';
+        const sec = state.securityLog || { events: [], failedLast24h: 0, activeTokensCount: 0 };
+
         const adminHtml = isAdmin ? `
             <div class="grid-2">
                 <div class="card">
                     <h2 class="card-title" style="margin-bottom:12px;">Dodaj novega uporabnika</h2>
                     <form id="createUserForm">
-                        <div class="field">
-                            <label for="cuUser">Uporabniško ime</label>
-                            <input id="cuUser" type="text" required minlength="3" maxlength="32" placeholder="npr. janja">
+                        <div class="form-grid-2">
+                            <div class="field">
+                                <label for="cuUser">Uporabniško ime</label>
+                                <input id="cuUser" type="text" required minlength="3" maxlength="32" placeholder="npr. janja">
+                            </div>
+                            <div class="field">
+                                <label for="cuDisplay">Ime in priimek</label>
+                                <input id="cuDisplay" type="text" placeholder="Janja Novak">
+                            </div>
                         </div>
-                        <div class="field">
-                            <label for="cuDisplay">Ime in priimek</label>
-                            <input id="cuDisplay" type="text" placeholder="Janja Novak">
-                        </div>
-                        <div class="field">
-                            <label for="cuRole">Vloga</label>
-                            <select id="cuRole">
-                                <option value="staff">Osebje / Skladiščnik (Izdaja, Inventura, Sync)</option>
-                                <option value="admin">Skrbnik (Polni dostop)</option>
-                            </select>
-                        </div>
-                        <div class="field">
-                            <label for="cuPass">Začetno geslo (vsaj 8 znakov)</label>
-                            <input id="cuPass" type="password" required minlength="8">
+                        <div class="form-grid-2">
+                            <div class="field">
+                                <label for="cuRole">Vloga</label>
+                                <select id="cuRole">
+                                    <option value="staff">Osebje / Skladiščnik</option>
+                                    <option value="admin">Skrbnik (Polni dostop)</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label for="cuPass">Začetno geslo (min 8 zn.)</label>
+                                <input id="cuPass" type="password" required minlength="8">
+                            </div>
                         </div>
                         <button class="btn btn-primary" type="submit">Ustvari uporabnika</button>
                     </form>
                 </div>
 
                 <div class="card">
-                    <h2 class="card-title" style="margin-bottom:8px;">Varnostna kopija podatkov (JSON)</h2>
-                    <p class="muted" style="margin-top:0;">Prenesi celotno bazo strežnika v JSON ali uvozi obstoječi backup iz Android APK-ja.</p>
+                    <h2 class="card-title" style="margin-bottom:12px;">Varnostna kopija &amp; Demo</h2>
+                    <p class="muted" style="margin-top:0;">Izvoz ali uvoz celotne sinhronizacijske baze (JSON) ter vzorčni podatki.</p>
                     <div class="row-gap" style="margin-bottom:12px;">
-                        <a class="btn btn-primary" href="api.php?action=backup_download&download=1">Prenesi Backup JSON</a>
+                        <a class="btn" href="api.php?action=backup_download&amp;download=1">Prenesi JSON kopijo</a>
+                        <button type="button" class="btn" id="btnSeedDemoUsr">Naloži vzorčne podatke</button>
                     </div>
                     <div class="field">
-                        <label for="backupUploadInput">Uvozi Backup JSON v strežnik</label>
-                        <input id="backupUploadInput" type="file" accept=".json,.skladisce,application/json">
+                        <label for="backupFileInput">Uvozi JSON varnostno kopijo (LWW spojitev)</label>
+                        <input id="backupFileInput" type="file" accept=".json,application/json">
                     </div>
-                    <button type="button" class="btn" id="btnImportBackup">Uvozi izbrano datoteko</button>
                 </div>
             </div>
 
             <div class="card">
-                <h2 class="card-title" style="margin-bottom:10px;">Uporabniki (${state.adminUsers.length})</h2>
+                <h2 class="card-title" style="margin-bottom:12px;">Uporabniki (${state.adminUsers.length})</h2>
                 <div class="table-wrap">
                     <table>
-                        <thead>
-                            <tr>
-                                <th>Uporabnik</th>
-                                <th>Vloga</th>
-                                <th>Status</th>
-                                <th>Zadnja prijava</th>
-                                <th>Dejanja</th>
-                            </tr>
-                        </thead>
+                        <thead><tr><th>Uporabnik</th><th>Vloga</th><th>Status</th><th>Zadnja prijava</th><th>Akcije</th></tr></thead>
                         <tbody>
                             ${state.adminUsers.map((u) => `
                                 <tr>
-                                    <td><strong>${esc(u.displayName)}</strong> <span class="muted">(${esc(u.username)})</span></td>
-                                    <td><span class="pill ${u.role === 'admin' ? 'info' : ''}">${esc(u.role)}</span></td>
+                                    <td><strong>${esc(u.displayName)}</strong><div class="muted">@${esc(u.username)}</div></td>
+                                    <td><span class="pill info">${u.role === 'admin' ? 'Skrbnik' : 'Osebje'}</span></td>
                                     <td><span class="pill ${u.isActive ? 'ok' : 'danger'}">${u.isActive ? 'Aktiven' : 'Onemogočen'}</span></td>
                                     <td class="muted">${esc(fmtDateTime(u.lastLoginAt))}</td>
-                                    <td>
-                                        <div class="row-gap">
-                                            ${u.id !== state.user.id ? `
-                                                <button type="button" class="btn btn-sm" data-act="toggle-user" data-id="${u.id}" data-active="${u.isActive ? '0' : '1'}">
-                                                    ${u.isActive ? 'Onemogoči' : 'Omogoči'}
-                                                </button>
-                                            ` : `<span class="muted">Trenutna seja</span>`}
-                                            <button type="button" class="btn btn-sm" data-act="reset-pw" data-id="${u.id}" data-name="${esc(u.username)}">Ponastavi geslo</button>
-                                        </div>
+                                    <td class="row-gap">
+                                        <button type="button" class="btn btn-sm" data-act="pw-reset" data-id="${u.id}" data-name="${esc(u.username)}">Geslo</button>
+                                        ${u.id !== state.user.id ? `<button type="button" class="btn btn-sm ${u.isActive ? 'btn-danger' : 'btn-success'}" data-act="toggle-user" data-id="${u.id}" data-active="${u.isActive ? '0' : '1'}">${u.isActive ? 'Onemogoči' : 'Aktiviraj'}</button>` : ''}
                                     </td>
                                 </tr>
                             `).join('')}
@@ -1214,32 +2719,47 @@
             </div>
 
             <div class="card">
-                <h2 class="card-title" style="margin-bottom:10px;">Povezane Android naprave (API žetoni)</h2>
+                <div class="card-head">
+                    <h2 class="card-title">Mobilni žetoni naprav (Android APK) (${state.adminTokens.length})</h2>
+                    <button type="button" class="btn btn-danger btn-sm" id="btnRevokeAllTokens">Prekliči vse žetone</button>
+                </div>
                 <div class="table-wrap">
                     <table>
-                        <thead>
-                            <tr>
-                                <th>Naprava</th>
-                                <th>Uporabnik</th>
-                                <th>Zadnja uporaba</th>
-                                <th>Velja do</th>
-                                <th>Stanje</th>
-                                <th></th>
-                            </tr>
-                        </thead>
+                        <thead><tr><th>Naprava</th><th>Uporabnik</th><th>Zadnji stik</th><th>Status</th><th></th></tr></thead>
                         <tbody>
                             ${state.adminTokens.length === 0
-                                ? `<tr><td colspan="6" class="muted">Ni izdanih žetonov naprav.</td></tr>`
+                                ? `<tr><td colspan="5" class="muted">Nobena mobilna naprava še ni povezana.</td></tr>`
                                 : state.adminTokens.map((t) => `
                                     <tr>
-                                        <td><strong>${esc(t.deviceName || 'Android')}</strong> <span class="muted">(${esc(t.deviceId)})</span></td>
-                                        <td>${esc(t.username)}</td>
-                                        <td class="muted">${esc(fmtDateTime(t.lastUsedAt))}</td>
-                                        <td class="muted">${esc(fmtDateTime(t.expiresAt))}</td>
+                                        <td><strong>${esc(t.deviceName || 'Android')}</strong><div class="muted">ID: ${esc(t.deviceId || '—')}</div></td>
+                                        <td>@${esc(t.username)}</td>
+                                        <td class="muted">${esc(fmtDateTime(t.lastUsedAt || t.createdAt))}</td>
                                         <td><span class="pill ${t.revoked ? 'danger' : 'ok'}">${t.revoked ? 'Preklican' : 'Aktiven'}</span></td>
-                                        <td>
-                                            ${!t.revoked ? `<button type="button" class="btn btn-danger btn-sm" data-act="revoke-tok" data-id="${t.id}">Prekliči dostop</button>` : ''}
-                                        </td>
+                                        <td>${!t.revoked ? `<button type="button" class="btn btn-danger btn-sm" data-act="revoke-tok" data-id="${t.id}">Prekliči</button>` : ''}</td>
+                                    </tr>
+                                `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-head">
+                    <h2 class="card-title">Varnostni dnevnik prijav</h2>
+                    <span class="pill ${sec.failedLast24h > 0 ? 'warn' : 'ok'}">Neuspešnih (24h): ${sec.failedLast24h}</span>
+                </div>
+                <div class="table-wrap" style="max-height:280px;overflow-y:auto;">
+                    <table>
+                        <thead><tr><th>Čas</th><th>Uporabnik</th><th>IP naslov</th><th>Izid</th></tr></thead>
+                        <tbody>
+                            ${sec.events.length === 0
+                                ? '<tr><td colspan="4" class="muted">Ni zabeleženih prijav.</td></tr>'
+                                : sec.events.map((ev) => `
+                                    <tr>
+                                        <td class="muted">${esc(fmtDateTime(ev.timestamp))}</td>
+                                        <td><strong>${esc(ev.username)}</strong></td>
+                                        <td class="sku-code">${esc(ev.ipAddress)}</td>
+                                        <td><span class="pill ${ev.success ? 'ok' : 'danger'}">${ev.success ? 'Uspešno' : 'Spodletelo'}</span></td>
                                     </tr>
                                 `).join('')}
                         </tbody>
@@ -1250,40 +2770,36 @@
 
         container.innerHTML = `
             <div class="card">
-                <h2 class="card-title" style="margin-bottom:10px;">Moj račun (${esc(state.user.displayName)} · ${esc(state.user.role)})</h2>
-                <form id="selfPwForm" class="row-gap" style="align-items:flex-end;">
-                    <div class="field" style="flex:1; min-width:180px; margin-bottom:0;">
-                        <label for="spCur">Trenutno geslo</label>
-                        <input id="spCur" type="password" required>
+                <h2 class="card-title" style="margin-bottom:12px;">Moj račun (${esc(state.user.displayName)} · @${esc(state.user.username)})</h2>
+                <form id="changePwForm" class="row-gap" style="align-items:flex-end;">
+                    <div class="field" style="flex:1;min-width:170px;margin-bottom:0;">
+                        <label for="curPw">Trenutno geslo</label>
+                        <input id="curPw" type="password" required>
                     </div>
-                    <div class="field" style="flex:1; min-width:180px; margin-bottom:0;">
-                        <label for="spNew">Novo geslo (vsaj 8 znakov)</label>
-                        <input id="spNew" type="password" required minlength="8">
+                    <div class="field" style="flex:1;min-width:170px;margin-bottom:0;">
+                        <label for="newPw">Novo geslo (min 8 zn.)</label>
+                        <input id="newPw" type="password" required minlength="8">
                     </div>
-                    <button type="submit" class="btn btn-primary">Spremeni geslo</button>
+                    <button type="submit" class="btn btn-primary">Posodobi moje geslo</button>
                 </form>
             </div>
             ${adminHtml}
         `;
 
-        document.getElementById('selfPwForm').addEventListener('submit', async (e) => {
+        document.getElementById('changePwForm')?.addEventListener('submit', async (e) => {
             e.preventDefault();
             try {
                 await api('change_password', {
                     method: 'POST',
-                    body: {
-                        currentPassword: document.getElementById('spCur').value,
-                        newPassword: document.getElementById('spNew').value,
-                    },
+                    body: { currentPassword: document.getElementById('curPw').value, newPassword: document.getElementById('newPw').value },
                 });
-                e.target.reset();
-                showToast('Geslo uspešno posodobljeno.');
+                document.getElementById('curPw').value = '';
+                document.getElementById('newPw').value = '';
+                showToast('Tvoje geslo je posodobljeno.');
             } catch (err) {
                 showToast(err.message, 'err');
             }
         });
-
-        if (!isAdmin) return;
 
         document.getElementById('createUserForm')?.addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -1297,7 +2813,6 @@
                         password: document.getElementById('cuPass').value,
                     },
                 });
-                e.target.reset();
                 await loadAdminUsers();
                 showToast('Uporabnik ustvarjen.');
                 renderTabContent();
@@ -1306,16 +2821,34 @@
             }
         });
 
+        document.getElementById('btnSeedDemoUsr')?.addEventListener('click', () => {
+            openConfirmModal({
+                title: 'Naloži vzorčne podatke?',
+                message: 'Dodanih bo 13 vzorčnih artiklov, skladišča in 3 črtne kode.',
+                confirmLabel: 'Naloži Demo',
+                onConfirm: seedDemoAndReload,
+            });
+        });
+
+        document.getElementById('btnRevokeAllTokens')?.addEventListener('click', () => {
+            openConfirmModal({
+                title: 'Prekliči vse mobilne žetone?',
+                message: 'Vse naprave Android se bodo morale ponovno prijaviti ob naslednji sinhronizaciji.',
+                confirmLabel: 'Prekliči vse',
+                danger: true,
+                onConfirm: async () => {
+                    const res = await api('admin_revoke_all_tokens', { method: 'POST', body: {} });
+                    await loadAdminUsers();
+                    showToast(`Preklicanih ${res.revokedCount} žetonov.`);
+                    renderTabContent();
+                },
+            });
+        });
+
         container.querySelectorAll('[data-act="toggle-user"]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 try {
-                    await api('admin_update_user', {
-                        method: 'POST',
-                        body: {
-                            userId: Number(btn.dataset.id),
-                            isActive: btn.dataset.active === '1',
-                        },
-                    });
+                    await api('admin_update_user', { method: 'POST', body: { userId: Number(btn.dataset.id), isActive: btn.dataset.active === '1' } });
                     await loadAdminUsers();
                     showToast('Status uporabnika posodobljen.');
                     renderTabContent();
@@ -1324,30 +2857,13 @@
                 }
             });
         });
-
-        container.querySelectorAll('[data-act="reset-pw"]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                const pw = window.prompt(`Novo geslo (vsaj 8 znakov) za ${btn.dataset.name}:`);
-                if (!pw) return;
-                try {
-                    await api('admin_update_user', {
-                        method: 'POST',
-                        body: { userId: Number(btn.dataset.id), newPassword: pw },
-                    });
-                    showToast(`Geslo za ${btn.dataset.name} ponastavljeno.`);
-                } catch (err) {
-                    showToast(err.message, 'err');
-                }
-            });
+        container.querySelectorAll('[data-act="pw-reset"]').forEach((btn) => {
+            btn.addEventListener('click', () => openResetPasswordModal(Number(btn.dataset.id), btn.dataset.name));
         });
-
         container.querySelectorAll('[data-act="revoke-tok"]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 try {
-                    await api('admin_revoke_token', {
-                        method: 'POST',
-                        body: { tokenId: Number(btn.dataset.id) },
-                    });
+                    await api('admin_revoke_token', { method: 'POST', body: { tokenId: Number(btn.dataset.id) } });
                     await loadAdminUsers();
                     showToast('Dostop napravi preklican.');
                     renderTabContent();
@@ -1357,124 +2873,138 @@
             });
         });
 
-        document.getElementById('btnImportBackup')?.addEventListener('click', async () => {
-            const fileInp = document.getElementById('backupUploadInput');
-            const f = fileInp?.files?.[0];
-            if (!f) {
-                showToast('Najprej izberi .json datoteko.', 'err');
-                return;
-            }
+        document.getElementById('backupFileInput')?.addEventListener('change', async (e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
             try {
-                const txt = await f.text();
-                const parsed = JSON.parse(txt);
+                const parsed = JSON.parse(await file.text());
                 const res = await api('admin_import_backup', { method: 'POST', body: parsed });
-                await loadInventory();
+                await refreshActiveData();
                 updateTopBarMeta();
                 showToast(`Uvoz uspel (+${res.mergeStats.addedArticles} artiklov, ${res.mergeStats.updatedRecords} zapisov).`);
+                renderTabContent();
             } catch (err) {
                 showToast(err.message || 'Neveljaven JSON.', 'err');
             }
         });
     }
 
-    function updateTopBarMeta() {
-        const el = document.getElementById('topHashPill');
-        if (el && state.syncMeta) {
-            el.textContent = `Strežnik v${state.syncMeta.dbVersion} · ${state.syncMeta.hashHex}`;
+    // --- SHELL & ROUTING ---
+    async function switchTab(tab) {
+        state.activeTab = tab;
+        document.querySelectorAll('.tab-btn[data-tab]').forEach((b) => {
+            b.classList.toggle('active', b.dataset.tab === tab);
+        });
+        renderTabContent();
+        try {
+            if (tab === 'pregled') { await loadDashboard(); renderTabContent(); }
+            if (tab === 'police') { await loadPoliceData(); renderTabContent(); }
+            if (tab === 'premiki') { await loadLogs(); renderTabContent(); }
+            if (tab === 'uporabniki' && state.user?.role === 'admin') { await loadAdminUsers(); renderTabContent(); }
+        } catch (err) {
+            showToast(err.message, 'err');
         }
     }
 
     function renderTabContent() {
         const container = document.getElementById('tabContent');
         if (!container) return;
-        if (state.activeTab === 'izdaja') renderIzdajaTab(container);
+        if (state.activeTab === 'pregled') renderPregledTab(container);
+        else if (state.activeTab === 'izdaja') renderIzdajaTab(container);
         else if (state.activeTab === 'inventura') renderInventuraTab(container);
         else if (state.activeTab === 'zaloga') renderZalogaTab(container);
+        else if (state.activeTab === 'police') renderPoliceTab(container);
         else if (state.activeTab === 'premiki') renderPremikiTab(container);
         else if (state.activeTab === 'uporabniki') renderUporabnikiTab(container);
     }
 
     function renderMainShell() {
-        const metaTxt = state.syncMeta ? `Strežnik v${state.syncMeta.dbVersion} · ${state.syncMeta.hashHex}` : 'Povezan';
         const tabs = [
+            ['pregled', 'Pregled'],
             ['izdaja', 'Izdaja'],
             ['inventura', 'Inventura'],
             ['zaloga', 'Zaloga'],
+            ['police', 'Police & Škatle'],
             ['premiki', 'Premiki'],
             ['uporabniki', 'Uporabniki & Sinhro'],
         ];
 
         appRoot.innerHTML = `
-            <header class="topbar">
+            <header class="topbar no-print">
                 <div class="topbar-inner">
                     <div class="brand-row">
                         <div class="brand-badge">S</div>
                         <div>
-                            <div class="brand-title">Skladišče Web Portal</div>
-                            <div class="brand-meta">Prijavljen: ${esc(state.user.displayName)} (${esc(state.user.role)})</div>
+                            <div class="brand-title">Skladišče Portal</div>
+                            <div class="brand-meta">${esc(state.user.displayName)} (${state.user.role === 'admin' ? 'Skrbnik' : 'Osebje'})</div>
                         </div>
                     </div>
                     <div class="topbar-actions">
-                        <span id="topHashPill" class="pill info">${esc(metaTxt)}</span>
-                        <button type="button" class="btn btn-sm" id="btnRefreshAll">Osveži stanje</button>
+                        <span class="pill ok" id="syncMetaPill">Povezan</span>
+                        <button type="button" class="btn btn-primary btn-sm" id="btnTopbarScan">📷 Skeniraj</button>
+                        <button type="button" class="btn btn-sm" id="btnThemeToggle">${state.theme === 'dark' ? '☀️ Svetla tema' : '🌙 Temna tema'}</button>
+                        <button type="button" class="btn btn-sm" id="btnQuickRefresh">Osveži</button>
                         <button type="button" class="btn btn-danger btn-sm" id="btnLogout">Odjava</button>
                     </div>
                 </div>
-                <nav class="nav-tabs" aria-label="Glavna navigacija">
+                <nav class="nav-tabs">
                     ${tabs.map(([id, lbl]) => `
                         <button type="button" class="tab-btn ${state.activeTab === id ? 'active' : ''}" data-tab="${id}">${lbl}</button>
                     `).join('')}
                 </nav>
             </header>
-            <main class="main-container">
-                <div id="tabContent"></div>
-            </main>
+            <main class="main-container" id="tabContent"></main>
         `;
 
-        document.getElementById('btnRefreshAll').addEventListener('click', async () => {
+        updateTopBarMeta();
+
+        appRoot.querySelectorAll('.tab-btn[data-tab]').forEach((b) => {
+            b.addEventListener('click', () => switchTab(b.dataset.tab));
+        });
+
+        document.getElementById('btnTopbarScan')?.addEventListener('click', () => openUniversalCameraScanner('barcode'));
+        document.getElementById('btnThemeToggle')?.addEventListener('click', toggleTheme);
+        document.getElementById('btnQuickRefresh')?.addEventListener('click', async () => {
             try {
-                await loadInventory();
-                if (state.activeTab === 'premiki') await loadLogs();
-                if (state.activeTab === 'uporabniki') await loadAdminUsers();
+                await refreshActiveData();
                 updateTopBarMeta();
                 renderTabContent();
-                showToast('Stanje osveženo.');
+                showToast('Podatki osveženi s strežnika.');
             } catch (err) {
                 showToast(err.message, 'err');
             }
         });
 
-        document.getElementById('btnLogout').addEventListener('click', async () => {
+        document.getElementById('btnLogout')?.addEventListener('click', async () => {
             try {
                 await api('logout', { method: 'POST' });
-            } catch { /* ignore */ }
+            } catch {
+                // Ignore logout errors
+            }
+            if (pollTimer) clearInterval(pollTimer);
             state.user = null;
             state.csrfToken = '';
+            closeModal();
             render();
-        });
-
-        appRoot.querySelectorAll('[data-tab]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                state.activeTab = btn.dataset.tab;
-                appRoot.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.activeTab));
-                if (state.activeTab === 'premiki') await loadLogs().catch((e) => showToast(e.message, 'err'));
-                if (state.activeTab === 'uporabniki') await loadAdminUsers().catch((e) => showToast(e.message, 'err'));
-                renderTabContent();
-            });
         });
 
         renderTabContent();
     }
 
     function render() {
-        if (state.loading) return;
+        if (state.loading) {
+            appRoot.innerHTML = `<div class="loading-shell"><div class="brand-badge">S</div><p>Nalaganje...</p></div>`;
+            return;
+        }
         if (state.needsSetup) {
             renderSetupView();
-        } else if (!state.user) {
-            renderLoginView();
-        } else {
-            renderMainShell();
+            return;
         }
+        if (!state.user) {
+            renderLoginView();
+            return;
+        }
+        renderMainShell();
     }
 
     bootstrap();
