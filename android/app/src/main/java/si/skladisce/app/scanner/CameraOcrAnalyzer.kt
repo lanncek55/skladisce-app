@@ -55,6 +55,7 @@ sealed interface ScanEvent {
 class CameraOcrAnalyzer(
     private val isAnalysisActive: () -> Boolean,
     private val isAutoTriggerEnabled: () -> Boolean,
+    private val getPendingPairBarcode: () -> String? = { null },
     private val onHudUpdated: (HudOverlayState) -> Unit,
     private val onScanEvent: (ScanEvent) -> Unit
 ) : ImageAnalysis.Analyzer {
@@ -107,12 +108,13 @@ class CameraOcrAnalyzer(
             val uprightH = if (rotation == 90 || rotation == 270) imageProxy.width else imageProxy.height
 
             val image0 = InputImage.fromMediaImage(mediaImage, rotation)
+            val pendingPair = getPendingPairBarcode()?.trim()?.takeIf { it.isNotEmpty() }
 
             // 1. Strojno branje črtnih kod in QR kod (Zero-Copy)
             val barcodes = runCatching { Tasks.await(barcodeScanner.process(image0)) }.getOrNull().orEmpty()
+            val barcodeTargets = mutableListOf<DetectedHudTarget>()
             if (barcodes.isNotEmpty()) {
                 val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L
-                val targets = mutableListOf<DetectedHudTarget>()
                 for ((idx, b) in barcodes.withIndex()) {
                     val raw = b.rawValue?.trim().orEmpty()
                     if (raw.isEmpty()) continue
@@ -128,11 +130,27 @@ class CameraOcrAnalyzer(
                         NormRect(0.22f, 0.34f, 0.78f, 0.66f)
                     }
 
+                    if (WarehouseOcrParser.isShelfQRCode(raw)) {
+                        val info = WarehouseOcrParser.parseShelfQR(raw)
+                        val qrTarget = DetectedHudTarget(
+                            id = "qr_${idx}_$raw",
+                            rect = normRect,
+                            label = "QR: ${info.code}",
+                            isPrimary = true,
+                            event = ScanEvent.ShelfQr(info)
+                        )
+                        lastDetectedHudAtMs = SystemClock.elapsedRealtime()
+                        onHudUpdated(HudOverlayState(listOf(qrTarget), uprightW, uprightH, elapsedMs))
+                        onScanEvent(qrTarget.event)
+                        return
+                    }
+
+                    if (pendingPair != null && raw.equals(pendingPair, ignoreCase = true)) {
+                        // Črtna koda je že v čakanju na povezavo – ne kažemo je ponovno kot glavno tarčo
+                        continue
+                    }
+
                     val (label, event) = when {
-                        WarehouseOcrParser.isShelfQRCode(raw) -> {
-                            val info = WarehouseOcrParser.parseShelfQR(raw)
-                            "QR: ${info.code}" to ScanEvent.ShelfQr(info)
-                        }
                         WarehouseOcrParser.parseMixedBoxBarcode(raw) != null -> {
                             val mixedId = WarehouseOcrParser.parseMixedBoxBarcode(raw)!!
                             "Škatla #$mixedId" to ScanEvent.MixedBox(mixedId)
@@ -142,37 +160,20 @@ class CameraOcrAnalyzer(
                         }
                     }
 
-                    targets.add(
+                    barcodeTargets.add(
                         DetectedHudTarget(
                             id = "bc_${idx}_$raw",
                             rect = normRect,
                             label = label,
-                            isPrimary = targets.isEmpty(),
+                            isPrimary = barcodeTargets.isEmpty() && pendingPair == null,
                             event = event
                         )
                     )
                 }
-
-                if (targets.isNotEmpty()) {
-                    lastDetectedHudAtMs = SystemClock.elapsedRealtime()
-                    onHudUpdated(
-                        HudOverlayState(
-                            targets = targets,
-                            frameWidth = uprightW,
-                            frameHeight = uprightH,
-                            lastLatencyMs = elapsedMs
-                        )
-                    )
-                    if (isAutoTriggerEnabled() || targets.first().event is ScanEvent.ShelfQr) {
-                        onScanEvent(targets.first().event)
-                    }
-                    return
-                }
             }
 
-            // 2. ML Kit OCR na 0°
-            val text0 = runCatching { Tasks.await(textRecognizer.process(image0)) }.getOrNull()
-            val res0 = text0?.let {
+            // 2. ML Kit OCR (teče vzporedno s črtnimi kodami, tako da sta oba okvirja na etiketi vidna hkrati)
+            var bestOcr: WarehouseScanResult? = runCatching { Tasks.await(textRecognizer.process(image0)) }.getOrNull()?.let {
                 WarehouseOcrParser.findBestBoxCandidate(
                     blocks = toBlocks(it),
                     imgW = uprightW,
@@ -181,57 +182,75 @@ class CameraOcrAnalyzer(
                     mode = "ocr_0"
                 )
             }
-            if (res0 != null && res0.bestSku.isNotEmpty()) {
-                val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L
-                emitOcrResult(res0, uprightW, uprightH, elapsedMs)
-                return
+
+            if ((bestOcr == null || bestOcr.bestSku.isEmpty()) && (barcodeTargets.isEmpty() || pendingPair != null)) {
+                val image180 = InputImage.fromMediaImage(mediaImage, (rotation + 180) % 360)
+                val res180 = runCatching { Tasks.await(textRecognizer.process(image180)) }.getOrNull()?.let {
+                    WarehouseOcrParser.findBestBoxCandidate(
+                        blocks = toBlocks(it),
+                        imgW = uprightW,
+                        imgH = uprightH,
+                        fullText = it.text,
+                        mode = "ocr_180"
+                    )
+                }
+                if (res180 != null && res180.bestSku.isNotEmpty()) {
+                    bestOcr = res180.copy(
+                        boxRect = res180.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 180) },
+                        otherBoxes = res180.otherBoxes.map { ob ->
+                            ob.copy(boxRect = ob.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 180) })
+                        }
+                    )
+                }
             }
 
-            // 3. ML Kit OCR na 180° (obrnjene škatle na paletah)
-            val image180 = InputImage.fromMediaImage(mediaImage, (rotation + 180) % 360)
-            val text180 = runCatching { Tasks.await(textRecognizer.process(image180)) }.getOrNull()
-            val res180 = text180?.let {
-                WarehouseOcrParser.findBestBoxCandidate(
-                    blocks = toBlocks(it),
-                    imgW = uprightW,
-                    imgH = uprightH,
-                    fullText = it.text,
-                    mode = "ocr_180"
-                )
-            }
-            if (res180 != null && res180.bestSku.isNotEmpty()) {
-                val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L
-                val unrotated = res180.copy(
-                    boxRect = res180.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 180) },
-                    otherBoxes = res180.otherBoxes.map { ob ->
-                        ob.copy(boxRect = ob.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 180) })
-                    }
-                )
-                emitOcrResult(unrotated, uprightW, uprightH, elapsedMs)
-                return
+            if ((bestOcr == null || bestOcr.bestSku.isEmpty()) && (barcodeTargets.isEmpty() || pendingPair != null)) {
+                val image90 = InputImage.fromMediaImage(mediaImage, (rotation + 90) % 360)
+                val res90 = runCatching { Tasks.await(textRecognizer.process(image90)) }.getOrNull()?.let {
+                    WarehouseOcrParser.findBestBoxCandidate(
+                        blocks = toBlocks(it),
+                        imgW = uprightH,
+                        imgH = uprightW,
+                        fullText = it.text,
+                        mode = "ocr_90"
+                    )
+                }
+                if (res90 != null && res90.bestSku.isNotEmpty()) {
+                    bestOcr = res90.copy(
+                        boxRect = res90.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 90) },
+                        otherBoxes = res90.otherBoxes.map { ob ->
+                            ob.copy(boxRect = ob.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 90) })
+                        }
+                    )
+                }
             }
 
-            // 4. ML Kit OCR na 90° (pokončne škatle)
-            val image90 = InputImage.fromMediaImage(mediaImage, (rotation + 90) % 360)
-            val text90 = runCatching { Tasks.await(textRecognizer.process(image90)) }.getOrNull()
-            val res90 = text90?.let {
-                WarehouseOcrParser.findBestBoxCandidate(
-                    blocks = toBlocks(it),
-                    imgW = uprightH,
-                    imgH = uprightW,
-                    fullText = it.text,
-                    mode = "ocr_90"
-                )
+            val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L
+            val ocrTargets = bestOcr?.takeIf { it.bestSku.isNotEmpty() }
+                ?.let { buildOcrTargets(it, uprightW, uprightH, elapsedMs, isPairing = pendingPair != null) }
+                .orEmpty()
+
+            val combinedTargets = if (pendingPair != null) {
+                ocrTargets + barcodeTargets.map { it.copy(isPrimary = false) }
+            } else {
+                barcodeTargets + ocrTargets.map {
+                    if (barcodeTargets.isNotEmpty()) it.copy(isPrimary = false) else it
+                }
             }
-            if (res90 != null && res90.bestSku.isNotEmpty()) {
-                val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L
-                val unrotated = res90.copy(
-                    boxRect = res90.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 90) },
-                    otherBoxes = res90.otherBoxes.map { ob ->
-                        ob.copy(boxRect = ob.boxRect?.let { r -> WarehouseOcrParser.unrotateNormRect(r, 90) })
-                    }
+
+            if (combinedTargets.isNotEmpty()) {
+                lastDetectedHudAtMs = SystemClock.elapsedRealtime()
+                onHudUpdated(
+                    HudOverlayState(
+                        targets = combinedTargets,
+                        frameWidth = uprightW,
+                        frameHeight = uprightH,
+                        lastLatencyMs = elapsedMs
+                    )
                 )
-                emitOcrResult(unrotated, uprightW, uprightH, elapsedMs)
+                if (isAutoTriggerEnabled() && pendingPair == null) {
+                    onScanEvent(combinedTargets.first().event)
+                }
                 return
             }
 
@@ -246,15 +265,21 @@ class CameraOcrAnalyzer(
         }
     }
 
-    private fun emitOcrResult(res: WarehouseScanResult, uprightW: Int, uprightH: Int, elapsedMs: Long) {
-        lastDetectedHudAtMs = SystemClock.elapsedRealtime()
+    private fun buildOcrTargets(
+        res: WarehouseScanResult,
+        uprightW: Int,
+        uprightH: Int,
+        elapsedMs: Long,
+        isPairing: Boolean
+    ): List<DetectedHudTarget> {
         val targets = mutableListOf<DetectedHudTarget>()
+        val prefix = if (isPairing) "🔗 Poveži: " else ""
         val primaryRect = res.boxRect ?: NormRect(0.14f, 0.24f, 0.86f, 0.76f)
         targets.add(
             DetectedHudTarget(
                 id = "ocr_0_${res.bestSku}_${res.boxCurrent}",
                 rect = primaryRect,
-                label = "${res.bestSku} • Box ${res.boxCurrent}/${res.boxTotal}",
+                label = "$prefix${res.bestSku} • Box ${res.boxCurrent}/${res.boxTotal}",
                 isPrimary = true,
                 event = ScanEvent.BoxOcr(res, uprightW, uprightH, elapsedMs)
             )
@@ -266,25 +291,14 @@ class CameraOcrAnalyzer(
                     DetectedHudTarget(
                         id = "ocr_${idx + 1}_${ob.bestSku}_${ob.boxCurrent}",
                         rect = oRect,
-                        label = "${ob.bestSku} • Box ${ob.boxCurrent}/${ob.boxTotal}",
+                        label = "$prefix${ob.bestSku} • Box ${ob.boxCurrent}/${ob.boxTotal}",
                         isPrimary = false,
                         event = ScanEvent.BoxOcr(ob, uprightW, uprightH, elapsedMs)
                     )
                 )
             }
         }
-
-        onHudUpdated(
-            HudOverlayState(
-                targets = targets,
-                frameWidth = uprightW,
-                frameHeight = uprightH,
-                lastLatencyMs = elapsedMs
-            )
-        )
-        if (isAutoTriggerEnabled()) {
-            onScanEvent(ScanEvent.BoxOcr(res, uprightW, uprightH, elapsedMs))
-        }
+        return targets
     }
 
     fun close() {

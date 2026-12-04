@@ -45,6 +45,7 @@ data class CloudSyncStatus(
     val serverUrl: String = "",
     val username: String = "",
     val displayName: String = "",
+    val userRole: String = "",
     val lastSyncAt: String = "",
     val serverHash: String = "",
     val autoSyncEnabled: Boolean = true,
@@ -273,7 +274,18 @@ class CloudSyncManager(
             try {
                 val payload = repository.getCloudSyncPayloadJson()
                 val res = CloudApiClient.sync(prefs.serverUrl, prefs.cloudToken, payload)
+
+                val srvWipeMs = WarehouseRepository.parseIsoMillis(res.serverLastWipeAt)
+                val localWipeMs = WarehouseRepository.parseIsoMillis(prefs.lastKnownWipeAt)
+                val remoteWipeApplied = srvWipeMs > 0L && srvWipeMs > localWipeMs
+                if (remoteWipeApplied) {
+                    repository.clearAllWarehouseData(wipeTimestamp = res.serverLastWipeAt, notifyRemote = false)
+                }
+
                 val merge = repository.mergeSyncPayloadJson(res.payloadJson, fromCloudSync = true)
+                if (res.serverLastWipeAt.isNotBlank() && srvWipeMs >= localWipeMs) {
+                    prefs.lastKnownWipeAt = res.serverLastWipeAt
+                }
 
                 prefs.clearCloudPending()
                 prefs.lastCloudSyncAt = res.serverTime
@@ -282,7 +294,11 @@ class CloudSyncManager(
                 }
                 lastSyncedFlag = true
 
-                val summaryMsg = "Sinhronizirano ($trigger): +${merge.addedArticles} art., ${merge.updatedRecords} posodobitev, +${merge.addedLogs} premikov."
+                val summaryMsg = if (remoteWipeApplied) {
+                    "Sinhronizirano: strežniška baza je bila izbrisana; lokalni podatki so usklajeni."
+                } else {
+                    "Sinhronizirano ($trigger): +${merge.addedArticles} art., ${merge.updatedRecords} posodobitev, +${merge.addedLogs} premikov."
+                }
                 _status.value = buildSnapshot(
                     isOnline = true,
                     stateOverride = CloudSyncState.SYNCED,
@@ -311,6 +327,70 @@ class CloudSyncManager(
                     },
                     msgOverride = errMsg
                 )
+                CloudSyncOutcome(ok = false, message = errMsg)
+            }
+        }
+    }
+
+    suspend fun wipeDatabaseWithAdminPassword(
+        adminPassword: String,
+        wipeServer: Boolean
+    ): CloudSyncOutcome {
+        if (!prefs.isCloudLoggedIn) {
+            val state = if (prefs.serverUrl.isNotBlank()) CloudSyncState.AUTH_REQUIRED else CloudSyncState.NOT_CONFIGURED
+            refreshStatusSnapshot(stateOverride = state)
+            return CloudSyncOutcome(ok = false, authExpired = state == CloudSyncState.AUTH_REQUIRED, message = "Prijava v strežnik je obvezna.")
+        }
+        if (!prefs.cloudUserRole.equals("admin", ignoreCase = true)) {
+            return CloudSyncOutcome(ok = false, message = "Za brisanje celotne baze je potrebna prijava s skrbniškim (admin) računom.")
+        }
+        if (!isCurrentlyOnline()) {
+            refreshStatusSnapshot(onlineOverride = false)
+            return CloudSyncOutcome(ok = false, message = "Za preverjanje skrbniškega gesla je potrebna spletna povezava.")
+        }
+        if (adminPassword.isEmpty()) {
+            return CloudSyncOutcome(ok = false, message = "Vnesi geslo skrbnika.")
+        }
+
+        return syncMutex.withLock {
+            try {
+                val res = CloudApiClient.adminWipeDatabase(
+                    rawServerUrl = prefs.serverUrl,
+                    token = prefs.cloudToken,
+                    password = adminPassword,
+                    wipeServer = wipeServer
+                )
+                repository.clearAllWarehouseData(
+                    wipeTimestamp = if (wipeServer) res.lastWipeAt.ifBlank { null } else null,
+                    notifyRemote = false
+                )
+                if (wipeServer && res.serverTime.isNotBlank()) {
+                    prefs.lastCloudSyncAt = res.serverTime
+                }
+                if (res.serverHash.isNotBlank()) {
+                    prefs.lastServerHash = res.serverHash
+                }
+                val msg = if (wipeServer) {
+                    "Celotna baza (strežnik in lokalno) je bila izbrisana."
+                } else {
+                    "Lokalna baza na napravi je bila izbrisana."
+                }
+                _status.value = buildSnapshot(
+                    isOnline = true,
+                    stateOverride = CloudSyncState.SYNCED,
+                    msgOverride = msg
+                )
+                CloudSyncOutcome(ok = true, message = msg)
+            } catch (authErr: CloudAuthExpiredException) {
+                prefs.cloudToken = ""
+                _status.value = buildSnapshot(
+                    isOnline = true,
+                    stateOverride = CloudSyncState.AUTH_REQUIRED,
+                    msgOverride = authErr.message ?: "Potrebna je ponovna prijava."
+                )
+                CloudSyncOutcome(ok = false, authExpired = true, message = authErr.message ?: "Potrebna prijava.")
+            } catch (e: Exception) {
+                val errMsg = e.message ?: "Brisanje baze ni uspelo."
                 CloudSyncOutcome(ok = false, message = errMsg)
             }
         }
@@ -364,6 +444,7 @@ class CloudSyncManager(
             serverUrl = prefs.serverUrl,
             username = prefs.cloudUsername,
             displayName = prefs.cloudDisplayName,
+            userRole = prefs.cloudUserRole,
             lastSyncAt = prefs.lastCloudSyncAt,
             serverHash = prefs.lastServerHash,
             autoSyncEnabled = prefs.cloudAutoSyncEnabled,

@@ -8,6 +8,7 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -17,10 +18,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import si.skladisce.app.BuildConfig
 import si.skladisce.app.SkladisceApplication
 import si.skladisce.app.ble.BleSyncEvent
 import si.skladisce.app.ble.BleSyncStatus
+import si.skladisce.app.cloud.AppUpdater
 import si.skladisce.app.cloud.CloudSyncStatus
+import si.skladisce.app.cloud.OtaUpdateUiState
 import si.skladisce.app.data.SyncHeaderInfo
 import si.skladisce.app.data.db.ArticleBarcodeEntity
 import si.skladisce.app.data.db.MovementLogEntity
@@ -88,7 +92,8 @@ data class ActiveScanCardState(
     val multiplier: Int = 1,
     val mode: String = "ocr_0",
     val latencyMs: Long = 0L,
-    val pairedBarcodeMatch: Boolean = false
+    val pairedBarcodeMatch: Boolean = false,
+    val pendingPairOnConfirm: Boolean = false
 )
 
 data class AddEditModalRequest(
@@ -97,7 +102,9 @@ data class AddEditModalRequest(
     val prefillName: String = "",
     val prefillBoxTotal: Int = 1,
     val prefillWarehouse: String = "spodnje",
-    val prefillLocation: String = ""
+    val prefillLocation: String = "",
+    val prefillBarcodeToPair: String = "",
+    val prefillBarcodeBoxNum: Int = 1
 )
 
 data class QuickStockChangeRequest(
@@ -223,6 +230,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentScanResult = MutableStateFlow<ActiveScanCardState?>(null)
     val currentScanResult: StateFlow<ActiveScanCardState?> = _currentScanResult.asStateFlow()
 
+    private val _pendingPairBarcode = MutableStateFlow<String?>(null)
+    val pendingPairBarcode: StateFlow<String?> = _pendingPairBarcode.asStateFlow()
+
     private val _lastScanLatencyMs = MutableStateFlow(0L)
     val lastScanLatencyMs: StateFlow<Long> = _lastScanLatencyMs.asStateFlow()
 
@@ -309,6 +319,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingBackupImportJson = MutableStateFlow<String?>(null)
     val pendingBackupImportJson: StateFlow<String?> = _pendingBackupImportJson.asStateFlow()
 
+    private val _otaState = MutableStateFlow(OtaUpdateUiState())
+    val otaState: StateFlow<OtaUpdateUiState> = _otaState.asStateFlow()
+
     init {
         viewModelScope.launch {
             ble.events.collectLatest { event ->
@@ -332,13 +345,149 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Samodejno osveži seznam inventure, ko se inventar spremeni in inventura še ni napolnjena
+        // Samodejno osveži seznam inventure, ko se inventura še ni napolnjena ali ko se baza sprazni ob daljinskem izbrisu
         viewModelScope.launch {
             allItems.collectLatest { items ->
-                if (_auditEntries.value.isEmpty() && items.isNotEmpty()) {
+                if (items.isEmpty()) {
+                    if (_auditEntries.value.isNotEmpty()) {
+                        _auditEntries.value = emptyList()
+                    }
+                } else if (_auditEntries.value.isEmpty()) {
                     rebuildAuditSession(items)
                 }
             }
+        }
+
+        // Počisti stare prenose in tiho preveri OTA posodobitve ob zagonu
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { AppUpdater.cleanupCachedApks(app) }
+            delay(4000L)
+            if (repo.prefs.isCloudLoggedIn && cloud.isCurrentlyOnline()) {
+                checkForAppUpdate(silent = true)
+            }
+        }
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        val url = repo.prefs.serverUrl
+        val tok = repo.prefs.cloudToken
+        if (url.isBlank() || tok.isBlank()) {
+            if (!silent) showMessage("Najprej se poveži na cPanel strežnik.")
+            return
+        }
+        viewModelScope.launch {
+            _otaState.value = _otaState.value.copy(
+                isChecking = true,
+                errorMessage = null,
+                statusMessage = "Preverjam posodobitve na strežniku..."
+            )
+            runCatching {
+                AppUpdater.checkForUpdate(url, tok, BuildConfig.VERSION_CODE)
+            }.onSuccess { res ->
+                if (!res.hasRelease || res.release == null) {
+                    _otaState.value = _otaState.value.copy(
+                        isChecking = false,
+                        updateAvailable = false,
+                        availableRelease = null,
+                        statusMessage = "Na strežniku še ni objavljene izdaje APK."
+                    )
+                    if (!silent) showMessage("Na strežniku še ni objavljenega APK-ja.")
+                } else if (res.updateAvailable) {
+                    val mbText = String.format(java.util.Locale.US, "%.1f MB", res.release.sizeBytes / 1048576.0)
+                    _otaState.value = _otaState.value.copy(
+                        isChecking = false,
+                        updateAvailable = true,
+                        availableRelease = res.release,
+                        showPromptDialog = true,
+                        statusMessage = "Na voljo: v${res.release.versionName} ($mbText)."
+                    )
+                } else {
+                    _otaState.value = _otaState.value.copy(
+                        isChecking = false,
+                        updateAvailable = false,
+                        availableRelease = res.release,
+                        statusMessage = "Aplikacija je posodobljena (v${BuildConfig.VERSION_NAME})."
+                    )
+                    if (!silent) showMessage("Uporabljaš najnovejšo različico (${BuildConfig.VERSION_NAME}).")
+                }
+            }.onFailure { err ->
+                _otaState.value = _otaState.value.copy(
+                    isChecking = false,
+                    errorMessage = err.message,
+                    statusMessage = err.message ?: "Napaka pri preverjanju posodobitev."
+                )
+                if (!silent) showMessage("Napaka OTA: ${err.message}")
+            }
+        }
+    }
+
+    fun startAppUpdateDownloadAndInstall() {
+        val rel = _otaState.value.availableRelease ?: return
+        val existing = _otaState.value.pendingInstallFile
+        if (existing != null && existing.exists() && AppUpdater.verifyFileSha256(existing, rel.sha256)) {
+            triggerOtaInstall(existing)
+            return
+        }
+        val url = repo.prefs.serverUrl
+        val tok = repo.prefs.cloudToken
+        if (url.isBlank() || tok.isBlank()) {
+            showMessage("Manjka cPanel prijava za prenos.")
+            return
+        }
+        viewModelScope.launch {
+            _otaState.value = _otaState.value.copy(
+                isDownloading = true,
+                downloadProgress = 0,
+                errorMessage = null,
+                needsUnknownSourcesPermission = false,
+                statusMessage = "Prenašam posodobitev v${rel.versionName}..."
+            )
+            runCatching {
+                AppUpdater.downloadAndVerifyApk(app, url, tok, rel) { pct ->
+                    _otaState.value = _otaState.value.copy(
+                        downloadProgress = pct,
+                        statusMessage = "Prenašanje APK: $pct %"
+                    )
+                }
+            }.onSuccess { apkFile ->
+                _otaState.value = _otaState.value.copy(
+                    isDownloading = false,
+                    downloadProgress = 100,
+                    pendingInstallFile = apkFile,
+                    statusMessage = "Prenos preverjen (SHA-256 OK). Pripravljen za namestitev."
+                )
+                triggerOtaInstall(apkFile)
+            }.onFailure { err ->
+                _otaState.value = _otaState.value.copy(
+                    isDownloading = false,
+                    errorMessage = err.message,
+                    statusMessage = err.message ?: "Prenos posodobitve ni uspel."
+                )
+                showMessage("Prenos OTA ni uspel: ${err.message}")
+            }
+        }
+    }
+
+    private fun triggerOtaInstall(apkFile: java.io.File) {
+        val launched = runCatching { AppUpdater.launchApkInstall(app, apkFile) }.getOrDefault(false)
+        if (!launched) {
+            _otaState.value = _otaState.value.copy(
+                needsUnknownSourcesPermission = true,
+                statusMessage = "Dovoli 'Namestitev iz neznanih virov', nato znova klikni Namesti."
+            )
+            showMessage("V nastavitvah dovoli namestitev iz tega vira, nato klikni Namesti.")
+        } else {
+            _otaState.value = _otaState.value.copy(
+                needsUnknownSourcesPermission = false,
+                showPromptDialog = false
+            )
+        }
+    }
+
+    fun dismissOtaPrompt() {
+        val mandatory = _otaState.value.availableRelease?.mandatory == true
+        if (!mandatory) {
+            _otaState.value = _otaState.value.copy(showPromptDialog = false)
         }
     }
 
@@ -390,12 +539,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             runCatching {
+                val modalReq = _addEditModal.value
                 if (isEdit) {
                     repo.updateItem(sku, name, category, boxTotal, minQuantity, shelfCapacity, shelfLocation, categoryType, primaryWarehouse, unit, notes, boxes)
                     showMessage("Artikel $sku posodobljen.")
                 } else {
                     val merged = repo.addOrMergeItem(sku, name, category, boxTotal, minQuantity, shelfCapacity, shelfLocation, categoryType, primaryWarehouse, unit, notes, boxes)
-                    showMessage(if (merged) "Zaloga združena z obstoječim artiklom $sku." else "Artikel $sku uspešno dodan.")
+                    val prefillBc = modalReq?.prefillBarcodeToPair?.trim().orEmpty()
+                    if (prefillBc.isNotEmpty()) {
+                        repo.pairBarcode(prefillBc, sku, max(1, modalReq?.prefillBarcodeBoxNum ?: 1))
+                        showMessage("Artikel $sku shranjen in povezan s črtno kodo $prefillBc.")
+                    } else {
+                        showMessage(if (merged) "Zaloga združena z obstoječim artiklom $sku." else "Artikel $sku uspešno dodan.")
+                    }
                 }
                 _addEditModal.value = null
                 refreshCurrentScanExistingItem()
@@ -521,6 +677,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Aktivni regal nastavljen: ${parsed.displayName}")
     }
 
+    fun clearPendingPairBarcode() {
+        _pendingPairBarcode.value = null
+    }
+
     fun clearScanResult() {
         _currentScanResult.value = null
         lastDetectedBoxKey = ""
@@ -559,15 +719,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastDetectedBoxKey = key
                 lastDetectedElapsedMs = now
                 _lastScanLatencyMs.value = event.elapsedMs
+
+                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(event.value)
+                val directExisting = allItems.value.firstOrNull { it.sku == event.value }
+
+                if (mappedBox == null && directExisting == null) {
+                    // Neznana črtna koda -> ne blokiramo dela s pojavnim oknom! Kamera ostane odprta.
+                    if (_pendingPairBarcode.value != event.value) {
+                        _pendingPairBarcode.value = event.value
+                        feedback.playShelfChime()
+                        feedback.vibrateShort()
+                    }
+                    return
+                }
+
+                _pendingPairBarcode.value = null
                 feedback.playSuccessBeep()
                 feedback.vibrateSuccess()
 
-                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(event.value)
-                val primary = when {
-                    mappedBox != null -> resolvedSku
-                    event.value.length == 7 && WarehouseOcrParser.isPrimaryValid(event.value) -> event.value
-                    else -> ""
-                }
+                val primary = if (mappedBox != null) resolvedSku else event.value
                 openScanResultCard(
                     WarehouseScanResult(
                         primarySku = primary,
@@ -589,7 +759,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _lastScanLatencyMs.value = event.elapsedMs
                 feedback.playSuccessBeep()
                 feedback.vibrateSuccess()
-                openScanResultCard(event.result, event.elapsedMs)
+
+                val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
+                if (pendingBc != null) {
+                    _pendingPairBarcode.value = null
+                    openScanResultCard(
+                        res = event.result.copy(barcode = pendingBc),
+                        latencyMs = event.elapsedMs,
+                        autoPairPendingBarcode = pendingBc
+                    )
+                } else {
+                    openScanResultCard(event.result, event.elapsedMs)
+                }
             }
         }
     }
@@ -598,23 +779,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clean = skuRaw.trim()
         if (clean.isEmpty()) return
         val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
+        val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() && it != clean }
+        if (pendingBc != null) {
+            _pendingPairBarcode.value = null
+        }
         openScanResultCard(
-            WarehouseScanResult(
+            res = WarehouseScanResult(
                 primarySku = resolvedSku,
-                barcode = if (mappedBox != null) clean else "",
+                barcode = pendingBc ?: (if (mappedBox != null) clean else ""),
                 name = "",
                 boxCurrent = mappedBox ?: 1,
                 boxTotal = 1,
                 mode = "manual"
             ),
-            0L
+            latencyMs = 0L,
+            autoPairPendingBarcode = pendingBc
         )
     }
 
-    private fun openScanResultCard(res: WarehouseScanResult, latencyMs: Long) {
-        val (barcodeSku, barcodeBox) = if (res.barcode.isNotBlank()) resolveCodeToSkuAndBox(res.barcode) else ("" to null)
-        val isPairedBarcode = barcodeBox != null && barcodeSku.isNotBlank()
-        val lookupKey = if (isPairedBarcode) barcodeSku else res.bestSku
+    private fun openScanResultCard(
+        res: WarehouseScanResult,
+        latencyMs: Long,
+        autoPairPendingBarcode: String? = null
+    ) {
+        val pendingBc = autoPairPendingBarcode?.trim()?.takeIf { it.isNotEmpty() }
+        val (barcodeSku, barcodeBox) = if (res.barcode.isNotBlank() && pendingBc == null) {
+            resolveCodeToSkuAndBox(res.barcode)
+        } else {
+            "" to null
+        }
+        val isKnownBarcodeMatch = barcodeBox != null && barcodeSku.isNotBlank()
+        val lookupKey = if (isKnownBarcodeMatch) barcodeSku else res.bestSku
 
         val itemsList = allItems.value
         val existing = itemsList.firstOrNull { it.sku == lookupKey }
@@ -652,11 +847,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: res.name.takeIf { it.isNotBlank() }
             ?: "Artikel $lookupKey"
 
+        var pairedMatch = isKnownBarcodeMatch
+        var pairOnConfirm = false
+        if (pendingBc != null) {
+            if (existing != null) {
+                pairedMatch = true
+                viewModelScope.launch {
+                    runCatching {
+                        repo.pairBarcode(pendingBc, existing.sku, boxNum)
+                        showMessage("🔗 Črtna koda $pendingBc povezana z ${existing.name} (Šk. $boxNum/$boxTotal).")
+                    }
+                }
+            } else {
+                pairOnConfirm = true
+            }
+        }
+
         _currentScanResult.value = ActiveScanCardState(
             sku = lookupKey,
-            primarySku = res.primarySku.ifBlank { if (isPairedBarcode) barcodeSku else "" },
+            primarySku = res.primarySku.ifBlank { if (isKnownBarcodeMatch) barcodeSku else "" },
             secondarySku = res.secondarySku,
-            barcode = res.barcode,
+            barcode = pendingBc ?: res.barcode,
             ocrName = res.name,
             nameInput = resolvedName,
             boxCurrent = boxNum,
@@ -670,7 +881,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             multiplier = 1,
             mode = res.mode,
             latencyMs = latencyMs,
-            pairedBarcodeMatch = isPairedBarcode
+            pairedBarcodeMatch = pairedMatch,
+            pendingPairOnConfirm = pairOnConfirm
         )
     }
 
@@ -678,15 +890,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _currentScanResult.value ?: return
         val existing = allItems.value.firstOrNull { it.sku == cur.sku }
         if (existing != null) {
+            val pairedNow = cur.barcode.isNotBlank() &&
+                allBarcodes.value.any { it.barcode.equals(cur.barcode, ignoreCase = true) && it.sku == existing.sku }
             _currentScanResult.value = cur.copy(
                 existingItem = existing,
-                nameInput = existing.name
+                nameInput = existing.name,
+                pairedBarcodeMatch = cur.pairedBarcodeMatch || pairedNow,
+                pendingPairOnConfirm = if (pairedNow) false else cur.pendingPairOnConfirm
             )
         }
     }
 
     fun updateScanCardName(name: String) {
         _currentScanResult.value = _currentScanResult.value?.copy(nameInput = name)
+    }
+
+    fun updateScanCardBoxCurrent(newBox: Int) {
+        val cur = _currentScanResult.value ?: return
+        val clamped = newBox.coerceIn(1, max(1, cur.boxTotal))
+        if (clamped == cur.boxCurrent) return
+        val boxLoc = cur.existingItem?.boxes?.get(clamped)?.location?.takeIf { it.isNotBlank() && it != "Brez lokacije" }
+        _currentScanResult.value = cur.copy(
+            boxCurrent = clamped,
+            locationInput = boxLoc ?: cur.locationInput
+        )
+        if (cur.pairedBarcodeMatch && cur.barcode.isNotBlank() && cur.existingItem != null) {
+            viewModelScope.launch {
+                runCatching {
+                    repo.pairBarcode(cur.barcode, cur.existingItem.sku, clamped)
+                    showMessage("🔗 Koda ${cur.barcode} posodobljena na Škatlo $clamped/${cur.boxTotal}.")
+                }
+            }
+        }
     }
 
     fun updateScanCardWarehouse(wh: String) {
@@ -722,6 +957,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     fallbackName = card.nameInput.trim(),
                     boxTotalIfNew = card.boxTotal
                 )
+                if (card.barcode.isNotBlank() && (card.pendingPairOnConfirm || !card.pairedBarcodeMatch)) {
+                    repo.pairBarcode(card.barcode, updatedItem.sku, card.boxCurrent)
+                }
                 _activeShelfCode.value = shelf
                 feedback.playSuccessBeep()
                 feedback.vibrateShort()
@@ -740,7 +978,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             prefillName = card.nameInput,
             prefillBoxTotal = card.boxTotal,
             prefillWarehouse = card.selectedWarehouse,
-            prefillLocation = card.locationInput
+            prefillLocation = card.locationInput,
+            prefillBarcodeToPair = card.barcode,
+            prefillBarcodeBoxNum = card.boxCurrent
         )
     }
 
@@ -774,7 +1014,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 boxRes != null -> {
                     feedback.playSuccessBeep()
                     feedback.vibrateSuccess()
-                    openScanResultCard(boxRes, elapsed)
+                    val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
+                    if (pendingBc != null) {
+                        _pendingPairBarcode.value = null
+                        openScanResultCard(
+                            res = boxRes.copy(barcode = pendingBc),
+                            latencyMs = elapsed,
+                            autoPairPendingBarcode = pendingBc
+                        )
+                    } else {
+                        openScanResultCard(boxRes, elapsed)
+                    }
                 }
                 else -> showMessage("Na sliki ni bilo zaznane veljavne etikete ali računa.")
             }
@@ -1237,19 +1487,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearAllItems() {
+    fun wipeDatabaseWithAdminPassword(
+        adminPassword: String,
+        wipeServer: Boolean,
+        onResult: (Boolean, String) -> Unit
+    ) {
         viewModelScope.launch {
-            repo.clearAllItems()
-            _auditEntries.value = emptyList()
-            showMessage("Vsi artikli so izbrisani.")
+            val res = cloud.wipeDatabaseWithAdminPassword(adminPassword, wipeServer)
+            if (res.ok) {
+                resetUiStateAfterDatabaseWipe()
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+                showMessage(res.message)
+            }
+            onResult(res.ok, res.message)
         }
     }
 
-    fun loadDemoData() {
-        viewModelScope.launch {
-            repo.seedDemoData()
-            showMessage("Vzorčni artikli uspešno naloženi.")
+    fun wipeLocalDatabaseStandalone(
+        confirmPhrase: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        if (repo.prefs.serverUrl.isNotBlank()) {
+            onResult(false, "Povezana aplikacija zahteva skrbniško geslo strežnika.")
+            return
         }
+        if (confirmPhrase.trim() != "IZBRIŠI") {
+            onResult(false, "Za potrditev vpiši IZBRIŠI.")
+            return
+        }
+        viewModelScope.launch {
+            repo.clearAllWarehouseData(wipeTimestamp = null, notifyRemote = false)
+            resetUiStateAfterDatabaseWipe()
+            feedback.playSuccessBeep()
+            val msg = "Lokalna baza je bila izbrisana."
+            showMessage(msg)
+            onResult(true, msg)
+        }
+    }
+
+    private fun resetUiStateAfterDatabaseWipe() {
+        _auditEntries.value = emptyList()
+        _currentScanResult.value = null
+        _pendingPairBarcode.value = null
+        _dispatchModal.value = null
+        _mixedPackDraftItems.value = emptyList()
+        _mixedPackPendingSku.value = ""
+        _repHitItem.value = null
+        _repLookupInput.value = ""
     }
 
     fun deduplicateItems() {

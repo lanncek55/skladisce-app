@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -107,6 +108,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
     val quickScannerTarget by viewModel.quickScannerTarget.collectAsState()
     val quickScannerContinuous by viewModel.quickScannerContinuous.collectAsState()
     val pendingImportJson by viewModel.pendingBackupImportJson.collectAsState()
+    val otaState by viewModel.otaState.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -396,6 +398,55 @@ fun SkladisceApp(viewModel: MainViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { viewModel.dismissPendingBackupImport() }) { Text("Prekliči") }
+            }
+        )
+    }
+
+    val otaRelease = otaState.availableRelease
+    if (otaState.showPromptDialog && otaRelease != null) {
+        val sizeMb = String.format(java.util.Locale.US, "%.1f MB", otaRelease.sizeBytes / 1048576.0)
+        AlertDialog(
+            onDismissRequest = { if (!otaRelease.mandatory && !otaState.isDownloading) viewModel.dismissOtaPrompt() },
+            containerColor = SkladisceColors.BgCard,
+            title = {
+                Text(
+                    text = if (otaRelease.mandatory) "Obvezna posodobitev v${otaRelease.versionName}" else "Nova različica v${otaRelease.versionName}",
+                    color = SkladisceColors.TextMain,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Velikost paketa: $sizeMb (preverjeno s SHA-256)", color = SkladisceColors.Primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    if (otaRelease.changelog.isNotBlank()) {
+                        Text(otaRelease.changelog, color = SkladisceColors.TextMain, fontSize = 13.sp)
+                    }
+                    if (otaState.isDownloading) {
+                        LinearProgressIndicator(
+                            progress = { (otaState.downloadProgress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(otaState.statusMessage, color = SkladisceColors.TextMuted, fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.startAppUpdateDownloadAndInstall() },
+                    enabled = !otaState.isDownloading
+                ) {
+                    val label = when {
+                        otaState.isDownloading -> "Prenašam..."
+                        otaState.pendingInstallFile != null -> "Namesti zdaj"
+                        else -> "Posodobi zdaj"
+                    }
+                    Text(label, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                if (!otaRelease.mandatory && !otaState.isDownloading) {
+                    TextButton(onClick = { viewModel.dismissOtaPrompt() }) { Text("Kasneje") }
+                }
             }
         )
     }

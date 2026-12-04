@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CloudDone
@@ -23,13 +24,16 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -44,13 +48,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import si.skladisce.app.BuildConfig
 import si.skladisce.app.cloud.CloudSyncState
 import si.skladisce.app.ui.MainViewModel
 import si.skladisce.app.ui.theme.SkladisceCard
 import si.skladisce.app.ui.theme.SkladisceColors
 import si.skladisce.app.ui.theme.StatusPill
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(viewModel: MainViewModel) {
@@ -59,9 +67,15 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val bleStatus by viewModel.bleStatus.collectAsState()
     val cloudStatus by viewModel.cloudStatus.collectAsState()
     val scattered by viewModel.scatteredItems.collectAsState()
+    val otaState by viewModel.otaState.collectAsState()
 
     var newWhName by remember { mutableStateOf("") }
     var showConfirmClearAll by remember { mutableStateOf(false) }
+    var wipeAdminPassword by remember { mutableStateOf("") }
+    var wipeServerChecked by remember { mutableStateOf(true) }
+    var wipeOfflineConfirm by remember { mutableStateOf("") }
+    var wipeError by remember { mutableStateOf<String?>(null) }
+    var isWiping by remember { mutableStateOf(false) }
 
     val importJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -152,6 +166,71 @@ fun SettingsScreen(viewModel: MainViewModel) {
                                 onClick = { viewModel.openCloudModal() },
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("Nastavi / Prijava v cPanel", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0b. OTA Posodobitve aplikacije
+        item {
+            SkladisceCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = if (otaState.updateAvailable) SkladisceColors.Success else SkladisceColors.Primary
+                        )
+                        Text("Posodobitve aplikacije (OTA)", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusPill(
+                            text = "Nameščeno: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            textColor = SkladisceColors.Primary,
+                            bgColor = Color(0x2238BDF8)
+                        )
+                        val rel = otaState.availableRelease
+                        if (otaState.updateAvailable && rel != null) {
+                            val mb = String.format(Locale.US, "%.1f MB", rel.sizeBytes / 1048576.0)
+                            StatusPill(
+                                text = "Novo: v${rel.versionName} ($mb)",
+                                textColor = SkladisceColors.Success,
+                                bgColor = SkladisceColors.SuccessBg
+                            )
+                        }
+                    }
+                    Text(otaState.statusMessage, color = SkladisceColors.TextMuted, fontSize = 12.sp)
+                    if (otaState.isDownloading) {
+                        LinearProgressIndicator(
+                            progress = { (otaState.downloadProgress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { viewModel.checkForAppUpdate(silent = false) },
+                            enabled = !otaState.isChecking && !otaState.isDownloading,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (otaState.isChecking) "Preverjam..." else "Preveri posodobitve", fontSize = 12.sp)
+                        }
+                        if (otaState.updateAvailable) {
+                            Button(
+                                onClick = { viewModel.startAppUpdateDownloadAndInstall() },
+                                enabled = !otaState.isDownloading,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    if (otaState.pendingInstallFile != null) "Namesti zdaj" else "Prenesi & namesti",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -301,24 +380,28 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
         }
 
-        // 5. Orodja baze SQLite (Room)
+        // 5. Upravljanje baze (Strežnik & Lokalna)
         item {
             SkladisceCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Orodja lokalne baze (SQLite Room)", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
+                    Text("Upravljanje baze (Strežnik & Lokalna)", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
                     OutlinedButton(onClick = { viewModel.deduplicateItems() }, modifier = Modifier.fillMaxWidth()) {
                         Text("Združi podvojene zapise zaloge")
                     }
-                    OutlinedButton(onClick = { viewModel.loadDemoData() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Naloži vzorčne artikle")
-                    }
                     Button(
-                        onClick = { showConfirmClearAll = true },
+                        onClick = {
+                            wipeAdminPassword = ""
+                            wipeServerChecked = true
+                            wipeOfflineConfirm = ""
+                            wipeError = null
+                            isWiping = false
+                            showConfirmClearAll = true
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.DangerBg, contentColor = SkladisceColors.Danger),
                         border = BorderStroke(1.dp, SkladisceColors.Danger.copy(alpha = 0.5f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Izbriši vse artikle iz baze", fontWeight = FontWeight.Bold)
+                        Text("Izbriši celotno bazo (Strežnik & Lokalna)...", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -326,21 +409,154 @@ fun SettingsScreen(viewModel: MainViewModel) {
     }
 
     if (showConfirmClearAll) {
+        val hasServer = cloudStatus.serverUrl.isNotBlank()
+        val isCloudLoggedIn = hasServer &&
+            cloudStatus.username.isNotBlank() &&
+            cloudStatus.state != CloudSyncState.NOT_CONFIGURED &&
+            cloudStatus.state != CloudSyncState.AUTH_REQUIRED
+        val isCloudAdmin = isCloudLoggedIn && cloudStatus.userRole.equals("admin", ignoreCase = true)
+
         AlertDialog(
-            onDismissRequest = { showConfirmClearAll = false },
-            containerColor = SkladisceColors.BgCard,
-            title = { Text("Izbrisati celotno zalogo?", color = SkladisceColors.Danger, fontWeight = FontWeight.Bold) },
-            text = { Text("To dejanje nepovratno izbriše vse artikle in zaloge na vseh regalih v bazi.", color = SkladisceColors.TextMuted) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showConfirmClearAll = false
-                        viewModel.clearAllItems()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Danger)
-                ) { Text("Izbriši vse") }
+            onDismissRequest = {
+                if (!isWiping) {
+                    wipeAdminPassword = ""
+                    wipeOfflineConfirm = ""
+                    wipeError = null
+                    showConfirmClearAll = false
+                }
             },
-            dismissButton = { TextButton(onClick = { showConfirmClearAll = false }) { Text("Prekliči") } }
+            containerColor = SkladisceColors.BgCard,
+            title = {
+                Text(
+                    "Izbriši celotno bazo?",
+                    color = SkladisceColors.Danger,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when {
+                        hasServer && !isCloudAdmin -> {
+                            Text(
+                                "Za brisanje celotne baze se moraš v razdelku »Strežniška sinhronizacija (cPanel)« prijaviti s skrbniškim (admin) računom.",
+                                color = SkladisceColors.TextMuted,
+                                fontSize = 13.sp
+                            )
+                        }
+                        hasServer && isCloudAdmin -> {
+                            Text(
+                                "To nepovratno izbriše vse artikle, zaloge na regalih, črtne kode, dnevnike premikov, mešane škatle, dopolnitve in prevzeme. Uporabniški računi in skladišča ostanejo.",
+                                color = SkladisceColors.TextMuted,
+                                fontSize = 13.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = wipeServerChecked,
+                                    onCheckedChange = { if (!isWiping) wipeServerChecked = it },
+                                    enabled = !isWiping
+                                )
+                                Text(
+                                    "Izbriši tudi na strežniku (in vseh povezanih napravah)",
+                                    color = SkladisceColors.TextMain,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            OutlinedTextField(
+                                value = wipeAdminPassword,
+                                onValueChange = {
+                                    wipeAdminPassword = it
+                                    wipeError = null
+                                },
+                                label = { Text("Geslo skrbnika (@${cloudStatus.username})") },
+                                singleLine = true,
+                                enabled = !isWiping,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        else -> {
+                            Text(
+                                "Aplikacija ni povezana s strežnikom. To dejanje nepovratno izbriše vse lokalne artikle, zaloge, črtne kode in zgodovino na tej napravi.",
+                                color = SkladisceColors.TextMuted,
+                                fontSize = 13.sp
+                            )
+                            OutlinedTextField(
+                                value = wipeOfflineConfirm,
+                                onValueChange = {
+                                    wipeOfflineConfirm = it
+                                    wipeError = null
+                                },
+                                label = { Text("Vpiši IZBRIŠI za potrditev") },
+                                singleLine = true,
+                                enabled = !isWiping,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    if (!wipeError.isNullOrBlank()) {
+                        Text(wipeError.orEmpty(), color = SkladisceColors.Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                    if (isWiping) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {
+                if (!hasServer || isCloudAdmin) {
+                    val canSubmit = if (hasServer) {
+                        wipeAdminPassword.isNotBlank() && !isWiping
+                    } else {
+                        wipeOfflineConfirm.trim() == "IZBRIŠI" && !isWiping
+                    }
+                    Button(
+                        enabled = canSubmit,
+                        onClick = {
+                            wipeError = null
+                            isWiping = true
+                            if (hasServer) {
+                                viewModel.wipeDatabaseWithAdminPassword(wipeAdminPassword, wipeServerChecked) { ok, msg ->
+                                    isWiping = false
+                                    if (ok) {
+                                        wipeAdminPassword = ""
+                                        wipeError = null
+                                        showConfirmClearAll = false
+                                    } else {
+                                        wipeError = msg
+                                    }
+                                }
+                            } else {
+                                viewModel.wipeLocalDatabaseStandalone(wipeOfflineConfirm) { ok, msg ->
+                                    isWiping = false
+                                    if (ok) {
+                                        wipeOfflineConfirm = ""
+                                        wipeError = null
+                                        showConfirmClearAll = false
+                                    } else {
+                                        wipeError = msg
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Danger)
+                    ) { Text(if (hasServer && wipeServerChecked) "Izbriši strežnik & lokalno" else "Izbriši lokalno bazo") }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isWiping,
+                    onClick = {
+                        wipeAdminPassword = ""
+                        wipeOfflineConfirm = ""
+                        wipeError = null
+                        showConfirmClearAll = false
+                    }
+                ) { Text(if (hasServer && !isCloudAdmin) "Zapri" else "Prekliči") }
+            }
         )
     }
 }

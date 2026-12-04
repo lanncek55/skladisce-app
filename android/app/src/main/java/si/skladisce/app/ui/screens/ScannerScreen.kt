@@ -82,6 +82,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
     val scanCard by viewModel.currentScanResult.collectAsState()
     val latencyMs by viewModel.lastScanLatencyMs.collectAsState()
     val warehouses by viewModel.warehouses.collectAsState()
+    val pendingPairBarcode by viewModel.pendingPairBarcode.collectAsState()
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -163,9 +164,10 @@ fun ScannerScreen(viewModel: MainViewModel) {
                 NativeCameraPreview(
                     modifier = Modifier.fillMaxSize(),
                     controller = cameraController,
-                    isAutoScanEnabled = isAutoScan && scanCard == null,
+                    isAutoScanEnabled = isAutoScan && scanCard == null && pendingPairBarcode == null,
                     isAnalysisActive = scanCard == null,
                     showIdleReticle = scanCard == null,
+                    pendingPairBarcode = pendingPairBarcode,
                     onScanEvent = { event -> viewModel.onScannerEvent(event) }
                 )
             } else {
@@ -244,20 +246,24 @@ fun ScannerScreen(viewModel: MainViewModel) {
                 }
             }
 
-            if (!isAutoScan && scanCard == null && hasCameraPermission && !isStaticBusy) {
+            if ((pendingPairBarcode != null || !isAutoScan) && scanCard == null && hasCameraPermission && !isStaticBusy) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 8.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xBB0F172A))
+                        .background(if (pendingPairBarcode != null) Color(0xDD075985) else Color(0xBB0F172A))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        "Tapni željeni okvir škatle ali kode za izbiro",
-                        color = Color(0xFFE2E8F0),
+                        if (pendingPairBarcode != null) {
+                            "Tapni na besedilo škatle za povezavo kode $pendingPairBarcode"
+                        } else {
+                            "Tapni željeni okvir škatle ali kode za izbiro"
+                        },
+                        color = Color(0xFFF8FAFC),
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -272,6 +278,55 @@ fun ScannerScreen(viewModel: MainViewModel) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         CircularProgressIndicator(color = SkladisceColors.Primary)
                         Text("Strojna ML Kit analiza...", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        // 2b. NEBLOKIRAJOČI PASEK ZA NEZNANO ČRTNO KODO (Ne prekriva kamere)
+        pendingPairBarcode?.let { unknownCode ->
+            if (scanCard == null) {
+                SkladisceCard(
+                    borderColor = SkladisceColors.Primary,
+                    containerColor = Color(0xFF0C2239),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Link, contentDescription = null, tint = SkladisceColors.Primary, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Koda $unknownCode še ni povezana",
+                                color = SkladisceColors.Primary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.5.sp
+                            )
+                            Text(
+                                "Tapni na besedilo škatle na kameri (ali vpiši šifro) za povezavo ali nov izdelek.",
+                                color = SkladisceColors.TextMain,
+                                fontSize = 11.sp
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                viewModel.openPairBarcodeModal(prefillBarcode = unknownCode)
+                                viewModel.clearPendingPairBarcode()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Seznam", color = SkladisceColors.Primary, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                        }
+                        IconButton(
+                            onClick = { viewModel.clearPendingPairBarcode() },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Prekliči", tint = SkladisceColors.TextMuted, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
@@ -333,6 +388,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
                 warehouses = warehouses.map { it.id to it.name },
                 onDismiss = { viewModel.clearScanResult() },
                 onNameChange = { viewModel.updateScanCardName(it) },
+                onBoxCurrentChange = { viewModel.updateScanCardBoxCurrent(it) },
                 onWarehouseChange = { viewModel.updateScanCardWarehouse(it) },
                 onLocationChange = { viewModel.updateScanCardLocation(it) },
                 onPiecesChange = { viewModel.updateScanCardPieces(it) },
@@ -440,6 +496,7 @@ private fun ScanResultConfirmCard(
     warehouses: List<Pair<String, String>>,
     onDismiss: () -> Unit,
     onNameChange: (String) -> Unit,
+    onBoxCurrentChange: (Int) -> Unit,
     onWarehouseChange: (String) -> Unit,
     onLocationChange: (String) -> Unit,
     onPiecesChange: (Int) -> Unit,
@@ -526,7 +583,13 @@ private fun ScanResultConfirmCard(
             if (card.barcode.isNotBlank()) {
                 if (card.pairedBarcodeMatch) {
                     StatusPill(
-                        "🔗 Povezana koda: ${card.barcode}",
+                        "🔗 Povezana koda: ${card.barcode} (Šk. ${card.boxCurrent}/${card.boxTotal})",
+                        SkladisceColors.Primary,
+                        Color(0x2238BDF8)
+                    )
+                } else if (card.pendingPairOnConfirm) {
+                    StatusPill(
+                        "🔗 Ob potrditvi se poveže koda: ${card.barcode} (Šk. ${card.boxCurrent}/${card.boxTotal})",
                         SkladisceColors.Primary,
                         Color(0x2238BDF8)
                     )
@@ -539,6 +602,23 @@ private fun ScanResultConfirmCard(
                         Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp), tint = SkladisceColors.Primary)
                         Spacer(Modifier.width(6.dp))
                         Text("Poveži črtno kodo ${card.barcode} z izdelkom", color = SkladisceColors.Primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            if (card.boxTotal > 1) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Škatla:", color = SkladisceColors.TextMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    for (b in 1..card.boxTotal) {
+                        FilterChip(
+                            selected = card.boxCurrent == b,
+                            onClick = { onBoxCurrentChange(b) },
+                            label = { Text("$b/${card.boxTotal}", fontSize = 11.5.sp) }
+                        )
                     }
                 }
             }

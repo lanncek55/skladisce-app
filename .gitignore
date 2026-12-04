@@ -12,3 +12,8 @@ android/local.properties
 android/capacitor-cordova-android-plugins/build/
 android/capacitor-cordova-android-plugins/.gradle/
 www/
+android/keystore/
+android/keystore.properties
+*.jks
+*.keystore
+cpanel-server/storage/releases/

@@ -38,6 +38,28 @@ function iso_with_seq(int $seq): string
     return gmdate('Y-m-d\TH:i:s', (int) floor($msTotal / 1000)) . sprintf('.%03dZ', $msTotal % 1000);
 }
 
+function get_releases_dir(array $cfg): string
+{
+    $sqlitePath = (string) ($cfg['sqlite_path'] ?? (__DIR__ . '/storage/skladisce.sqlite'));
+    return dirname($sqlitePath) . DIRECTORY_SEPARATOR . 'releases';
+}
+
+function read_release_meta(array $cfg): ?array
+{
+    $dir      = get_releases_dir($cfg);
+    $metaPath = $dir . DIRECTORY_SEPARATOR . 'release.json';
+    $apkPath  = $dir . DIRECTORY_SEPARATOR . 'Skladisce-latest.apk';
+    if (!is_file($metaPath) || !is_file($apkPath)) {
+        return null;
+    }
+    $decoded = json_decode((string) @file_get_contents($metaPath), true);
+    if (!is_array($decoded) || empty($decoded['versionCode'])) {
+        return null;
+    }
+    $decoded['sizeBytes'] = (int) @filesize($apkPath);
+    return $decoded;
+}
+
 require_once __DIR__ . '/inc/db.php';
 require_once __DIR__ . '/inc/auth.php';
 require_once __DIR__ . '/inc/sync.php';
@@ -162,6 +184,98 @@ try {
         }
         session_destroy();
         json_ok(['message' => 'Uspešna odjava.']);
+    }
+
+    // --- 2b. NALAGANJE OTA APK POSODOBITVE (MULTIPART PRED JSON PARSERJEM) ---
+    if ($action === 'admin_upload_release' && $method === 'POST') {
+        $auth = require_auth($pdo, $cfg, true, true, []);
+        if (empty($_FILES['apk']) || !is_array($_FILES['apk'])) {
+            json_error('Manjka datoteka APK (polje apk).', 400);
+        }
+        $file = $_FILES['apk'];
+        $err  = (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE);
+        if ($err !== UPLOAD_ERR_OK) {
+            $errMsg = match ($err) {
+                UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => 'APK presega dovoljeno velikost za nalaganje na strežniku (64 MB).',
+                UPLOAD_ERR_PARTIAL                        => 'Prenos APK datoteke je bil prekinjen.',
+                default                                   => "Napaka pri nalaganju APK datoteke (koda {$err}).",
+            };
+            json_error($errMsg, 400);
+        }
+
+        $origName = trim((string) ($file['name'] ?? ''));
+        $tmpPath  = (string) ($file['tmp_name'] ?? '');
+        $size     = (int) ($file['size'] ?? 0);
+        if (!preg_match('/\.apk$/i', $origName)) {
+            json_error('Dovoljene so samo .apk datoteke.', 400);
+        }
+        if ($size <= 0 || $size > 67108864) {
+            json_error('Velikost APK mora biti med 1 B in 64 MB.', 400);
+        }
+        if ($tmpPath === '' || !is_uploaded_file($tmpPath)) {
+            json_error('Neveljavna začasna naložena datoteka.', 400);
+        }
+
+        $fh   = @fopen($tmpPath, 'rb');
+        $head = $fh ? fread($fh, 4) : '';
+        if ($fh) {
+            fclose($fh);
+        }
+        if ($head !== "PK\x03\x04") {
+            json_error('Datoteka ni veljaven Android APK (manjka ZIP/APK podpis PK).', 400);
+        }
+
+        $versionCode = (int) ($_POST['versionCode'] ?? 0);
+        $versionName = substr(trim((string) ($_POST['versionName'] ?? '')), 0, 40);
+        $changelog   = substr(trim((string) ($_POST['changelog'] ?? '')), 0, 2000);
+        $mandatoryRaw = strtolower(trim((string) ($_POST['mandatory'] ?? '0')));
+        $mandatory   = in_array($mandatoryRaw, ['1', 'true', 'yes', 'on'], true);
+
+        if ($versionCode < 1) {
+            json_error('versionCode mora biti pozitivno celo število (>= 1).', 400);
+        }
+        if ($versionName === '') {
+            json_error('versionName (npr. 2.1.0) je obvezen.', 400);
+        }
+
+        $relDir = get_releases_dir($cfg);
+        if (!is_dir($relDir) && !mkdir($relDir, 0750, true) && !is_dir($relDir)) {
+            json_error('Ni mogoče ustvariti mape storage/releases.', 500);
+        }
+
+        $partApk  = $relDir . DIRECTORY_SEPARATOR . 'Skladisce-latest.apk.part';
+        $finalApk = $relDir . DIRECTORY_SEPARATOR . 'Skladisce-latest.apk';
+        $metaPath = $relDir . DIRECTORY_SEPARATOR . 'release.json';
+        if (is_file($partApk)) {
+            @unlink($partApk);
+        }
+        if (!move_uploaded_file($tmpPath, $partApk)) {
+            json_error('Shranjevanje APK datoteke na strežnik ni uspelo.', 500);
+        }
+
+        $sha256     = strtolower((string) hash_file('sha256', $partApk));
+        $actualSize = (int) @filesize($partApk);
+        if (!@rename($partApk, $finalApk)) {
+            @copy($partApk, $finalApk);
+            @unlink($partApk);
+        }
+
+        $safeVerFile = preg_replace('/[^0-9A-Za-z._-]+/', '-', $versionName) ?: (string) $versionCode;
+        $meta = [
+            'versionCode' => $versionCode,
+            'versionName' => $versionName,
+            'changelog'   => $changelog,
+            'mandatory'   => $mandatory,
+            'sha256'      => $sha256,
+            'sizeBytes'   => $actualSize,
+            'fileName'    => "Skladisce-v{$safeVerFile}.apk",
+            'uploadedAt'  => iso_now(),
+            'uploadedBy'  => $auth['user']['username'],
+            'downloadPath'=> 'api.php?action=app_update_download',
+        ];
+        file_put_contents($metaPath, json_encode($meta, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+        json_ok(['release' => $meta], 201);
     }
 
     // --- 3. AVTENTIKACIJA ZA VSE PREOSTALE KONČNE TOČKE ---
@@ -567,6 +681,7 @@ try {
             'hashHex'       => $meta['hashHex'],
             'serverTime'    => $meta['serverTime'],
             'lastSyncAt'    => $meta['lastSyncAt'],
+            'lastWipeAt'    => $meta['lastWipeAt'],
             'articlesCount' => $artCount,
         ]);
     }
@@ -579,12 +694,13 @@ try {
 
         json_ok([
             'mergeStats' => [
-                'addedArticles'     => $stats['addedArticles'],
-                'updatedRecords'    => $stats['updatedRecords'],
-                'addedLogs'         => $stats['addedLogs'],
-                'mixedBoxes'        => $stats['mixedBoxes'],
-                'replenishments'    => $stats['replenishments'],
-                'receivingSessions' => $stats['receivingSessions'],
+                'addedArticles'        => $stats['addedArticles'],
+                'updatedRecords'       => $stats['updatedRecords'],
+                'addedLogs'            => $stats['addedLogs'],
+                'mixedBoxes'           => $stats['mixedBoxes'],
+                'replenishments'       => $stats['replenishments'],
+                'receivingSessions'    => $stats['receivingSessions'],
+                'wipedSinceClientSync' => !empty($stats['wipedSinceClientSync']),
             ],
             'serverTime' => iso_now(),
             'syncMeta'   => $stats['syncMeta'],
@@ -722,7 +838,7 @@ try {
         if (empty($backupPayload['articles']) && empty($backupPayload['stockLocations'])) {
             json_error('JSON ne vsebuje artiklov ali zalog.', 400);
         }
-        $stats = merge_sync_payload($pdo, $backupPayload, $auth['user']['username']);
+        $stats = merge_sync_payload($pdo, $backupPayload, $auth['user']['username'], true);
         json_ok([
             'mergeStats' => $stats,
             'syncMeta'   => $stats['syncMeta'],
@@ -1343,107 +1459,80 @@ try {
         json_ok(['warehouse' => ['id' => $slug, 'name' => $name, 'isStore' => $isStore === 1, 'colorHex' => $color], 'syncMeta' => $meta], 201);
     }
 
-    // --- 11. ADMIN NAPREDNO (DEMO PODATKI, VARNOSTNI DNEVNIK, PREKLIC ŽETONOV) ---
+    // --- 11. ADMIN NAPREDNO (VZORČNI PODATKI ONEMOGOČENI, VARNOSTNI DNEVNIK, PREKLIC ŽETONOV, IZBRIS BAZE) ---
     if ($action === 'admin_seed_demo' && $method === 'POST') {
+        require_auth($pdo, $cfg, true, true, $body);
+        json_error('Nalaganje testnih/vzorčnih podatkov je onemogočeno.', 403);
+    }
+
+    if ($action === 'admin_wipe_database' && $method === 'POST') {
         $auth  = require_auth($pdo, $cfg, true, true, $body);
         $actor = $auth['user']['username'];
-        $now   = iso_now();
+        $ip    = get_client_ip();
+        $rlKey = 'wipe:' . $actor;
 
-        $defaultWhs = [
-            ['id' => 'trgovina', 'name' => 'Prodajalna (Police)', 'is_store' => 1, 'is_default' => 1, 'color_hex' => '#38bdf8'],
-            ['id' => 'zgornje',  'name' => 'Zgornje skladišče (Soft)', 'is_store' => 0, 'is_default' => 1, 'color_hex' => '#10b981'],
-            ['id' => 'spodnje',  'name' => 'Spodnje skladišče (Pohištvo)', 'is_store' => 0, 'is_default' => 1, 'color_hex' => '#f59e0b'],
-        ];
-        $demoArticles = [
-            ['3600123', 'Vrtni stol MELLBY jeklo/tekstilen črna', 'Vrtno pohištvo', 1, 4, 'kos', 'furniture', 'spodnje', 'Enodelni stol, zložljiv', [[1, 'Regal A-01', 12, 'spodnje']]],
-            ['3600456', 'Vrtna miza SANDVIG Š82xD140 siva', 'Vrtno pohištvo', 1, 2, 'kos', 'furniture', 'spodnje', 'Zadnji kos na zalogi', [[1, 'Regal A-03', 1, 'spodnje']]],
-            ['3651003', 'Garderobna omara TARP 3 vrata bela', 'Pohištvo', 3, 1, 'garnitura', 'furniture', 'spodnje', 'Velika omara 150x200 cm, 3 škatle', [[1, 'Regal G-01 (ogrodje)', 3, 'spodnje'], [2, 'Regal G-02 (police)', 3, 'spodnje'], [3, 'Regal G-03 (vrata z ogledalom)', 3, 'spodnje']]],
-            ['3698710', 'Posteljni okvir ABILD 160x200 hrast', 'Vzmetnice & Nadvložki', 2, 2, 'garnitura', 'furniture', 'spodnje', '2 cela kompleta, 3x Box 1/2 je viška', [[1, 'Regal P-01 (vzglavje)', 5, 'spodnje'], [2, 'Regal P-02 (okvir & stranice)', 2, 'spodnje']]],
-            ['3618930', 'Predalnik LIMFJORDEN 4 predali bela', 'Pohištvo', 2, 2, 'garnitura', 'furniture', 'spodnje', 'Škatla 1/2 razdeljena na P-04 in P-09 rezervo', [[1, 'Regal P-04 (ogrodje)', 4, 'spodnje'], [1, 'Regal P-09 (rezerva)', 2, 'spodnje'], [2, 'Regal P-05 (predali)', 6, 'spodnje']]],
-            ['3670619', 'DIVERSES', 'Splošno', 1, 2, 'kos', 'soft', 'zgornje', 'Pomožni artikel za račune', [[1, 'Regal D-01', 8, 'zgornje']]],
-            ['3601370', 'Zložljiv stol VOEL žamet temno siva', 'Stoli & Mize', 1, 2, 'kos', 'soft', 'zgornje', 'Zložljivi stoli (Zgornje skladišče)', [[1, 'Regal S-01', 6, 'zgornje']]],
-            ['3600634', 'Računalniška miza HALSTED 60x120 črna', 'Pohištvo', 1, 1, 'kos', 'furniture', 'spodnje', 'Pisarniške in računalniške mize', [[1, 'Regal M-02', 4, 'spodnje']]],
-            ['3680079', 'Gaming stol RANDRUP črno umetno usnje/mr', 'Pohištvo', 1, 1, 'kos', 'furniture', 'spodnje', 'Gaming stoli v škatlah', [[1, 'Regal S-04', 3, 'spodnje']]],
-            ['3600628', 'Klubska mizica RANDERUP Ø47 črna', 'Pohištvo', 1, 2, 'kos', 'furniture', 'spodnje', 'Klubske mizice', [[1, 'Regal M-05', 5, 'spodnje']]],
-            ['3650044', 'Pisarniška miza ASTRUP 60x120 črna', 'Mize & Pisarna', 1, 2, 'kos', 'furniture', 'spodnje', 'Desk ASTRUP 60x120 black', [[1, 'Regal M-01', 4, 'spodnje']]],
-            ['3640447', 'Miza MARSTRAND 50x100 hrast', 'Mize & Pisarna', 1, 2, 'kos', 'furniture', 'spodnje', 'Desk MARSTRAND 50x100 n.oak', [[1, 'Regal M-03', 3, 'spodnje']]],
-            ['3690176', 'Gaming miza LINDHOLM z LED črna', 'Mize & Pisarna', 1, 2, 'kos', 'furniture', 'spodnje', 'Gaming desk LINDHOLM w/LED black', [[1, 'Regal M-04', 2, 'spodnje']]],
-        ];
-        $demoBarcodes = [
-            ['5708294360123', '3600123', 1, 'Glavni EAN-13'],
-            ['5708294365003', '3651003', 1, 'TARP Škatla 1/3'],
-            ['5708294361893', '3618930', 1, 'LIMFJORDEN EAN'],
-        ];
+        if (is_rate_limited($pdo, $cfg, $ip, $rlKey)) {
+            json_error('Preveč napačnih poskusov vnosa skrbniškega gesla. Počakaj nekaj minut.', 429);
+        }
 
+        $password = (string) ($body['password'] ?? '');
+        $stmtPw = $pdo->prepare('SELECT password_hash FROM users WHERE id = ? LIMIT 1');
+        $stmtPw->execute([$auth['user']['id']]);
+        $pwHash = (string) $stmtPw->fetchColumn();
+        if ($password === '' || $pwHash === '' || !password_verify($password, $pwHash)) {
+            record_login_attempt($pdo, $ip, $rlKey, false);
+            json_error('Napačno skrbniško geslo. Brisanje baze je preklicano.', 403);
+        }
+        record_login_attempt($pdo, $ip, $rlKey, true);
+
+        if (!empty($body['verifyOnly'])) {
+            json_ok([
+                'verified' => true,
+                'wiped'    => false,
+                'syncMeta' => get_sync_meta_info($pdo),
+            ]);
+        }
+
+        $now = iso_now();
         $pdo->beginTransaction();
         try {
-            foreach ($defaultWhs as $w) {
-                db_upsert($pdo, 'warehouses', $w, ['id']);
+            $tablesToWipe = [
+                'articles',
+                'stock_locations',
+                'article_barcodes',
+                'logs',
+                'mixed_boxes',
+                'replenishment_list',
+                'receiving_sessions',
+            ];
+            foreach ($tablesToWipe as $tbl) {
+                $pdo->exec("DELETE FROM {$tbl}");
             }
-            foreach ($demoArticles as $da) {
-                [$sku, $name, $cat, $bTotal, $minQ, $unit, $cType, $pWh, $notes, $boxes] = $da;
-                db_upsert($pdo, 'articles', [
-                    'sku'               => $sku,
-                    'name'              => $name,
-                    'category'          => $cat,
-                    'box_total'         => $bTotal,
-                    'min_quantity'      => $minQ,
-                    'shelf_capacity'    => 0,
-                    'shelf_location'    => $boxes[0][1] ?? '',
-                    'category_type'     => $cType,
-                    'primary_warehouse' => $pWh,
-                    'unit'              => $unit,
-                    'notes'             => $notes,
-                    'last_updated'      => $now,
-                ], ['sku']);
-                foreach ($boxes as $idx => [$bNum, $shelf, $cnt, $wh]) {
-                    db_upsert($pdo, 'stock_locations', [
-                        'id'           => build_stock_id($sku, $bNum, $shelf),
-                        'sku'          => $sku,
-                        'box_num'      => $bNum,
-                        'shelf'        => $shelf,
-                        'warehouse'    => $wh,
-                        'box_id'       => null,
-                        'count'        => $cnt,
-                        'is_primary'   => $idx === 0 ? 1 : 0,
-                        'last_updated' => $now,
-                    ], ['id']);
+
+            $defaultWarehouses = [
+                ['trgovina', 'Prodajalna (Police)', 1, 1, '#34d399'],
+                ['zgornje', 'Zgornje skladišče (Soft)', 0, 1, '#38bdf8'],
+                ['spodnje', 'Spodnje skladišče (Pohištvo)', 0, 1, '#fbbf24'],
+            ];
+            $chkWh = $pdo->prepare('SELECT COUNT(*) FROM warehouses WHERE id = ?');
+            $insWh = $pdo->prepare('INSERT INTO warehouses (id, name, is_store, is_default, color_hex) VALUES (?, ?, ?, ?, ?)');
+            foreach ($defaultWarehouses as [$whId, $whName, $isStore, $isDef, $whColor]) {
+                $chkWh->execute([$whId]);
+                if ((int) $chkWh->fetchColumn() === 0) {
+                    $insWh->execute([$whId, $whName, $isStore, $isDef, $whColor]);
                 }
             }
-            foreach ($demoBarcodes as [$bc, $sku, $bNum, $lbl]) {
-                db_upsert($pdo, 'article_barcodes', [
-                    'barcode'    => $bc,
-                    'sku'        => $sku,
-                    'box_num'    => $bNum,
-                    'label'      => $lbl,
-                    'created_at' => $now,
-                ], ['barcode']);
-            }
 
-            $dk = build_log_dedup_key($now, 'DEMO', 1, 'Splet', 'seed', count($demoArticles), "WEB:{$actor}");
-            $pdo->prepare(
-                'INSERT INTO logs (dedup_key, sku, item_name, box_num, shelf, change_type, change_amount, resulting_qty, note, device_id, user_name, timestamp)
-                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)'
-            )->execute([
-                $dk,
-                'DEMO',
-                'Vzorčni katalog artiklov',
-                'Splet',
-                'seed',
-                count($demoArticles),
-                count($demoArticles),
-                'Naložen vzorčni katalog (13 artiklov, 3 črtne kode)',
-                "WEB:{$actor}",
-                $actor,
-                $now,
-            ]);
-
+            db_upsert($pdo, 'sync_meta', ['meta_key' => 'last_wipe_at', 'meta_value' => $now], ['meta_key']);
+            db_upsert($pdo, 'sync_meta', ['meta_key' => 'last_wipe_by', 'meta_value' => $actor], ['meta_key']);
             $meta = bump_server_sync_meta($pdo, $actor);
             $pdo->commit();
+
             json_ok([
-                'seededArticles' => count($demoArticles),
-                'seededBarcodes' => count($demoBarcodes),
-                'syncMeta'       => $meta,
+                'verified'   => true,
+                'wiped'      => true,
+                'lastWipeAt' => $now,
+                'syncMeta'   => $meta,
             ]);
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
@@ -1485,6 +1574,47 @@ try {
             'revokedCount' => $stmt->rowCount(),
             'message'      => 'Vsi aktivni mobilni žetoni so bili preklicani.',
         ]);
+    }
+
+    // --- 12. OTA POSODOBITVE ANDROID APLIKACIJE ---
+    if ($action === 'app_update_check' && $method === 'GET') {
+        require_auth($pdo, $cfg, false, false);
+        $currentCode = (int) ($_GET['currentVersionCode'] ?? 0);
+        $rel = read_release_meta($cfg);
+        $updateAvail = $rel !== null && ((int) $rel['versionCode']) > $currentCode;
+        json_ok([
+            'hasRelease'      => $rel !== null,
+            'updateAvailable' => $updateAvail,
+            'release'         => $rel,
+            'maxUploadBytes'  => 67108864,
+        ]);
+    }
+
+    if ($action === 'app_update_download' && $method === 'GET') {
+        require_auth($pdo, $cfg, false, false);
+        $rel = read_release_meta($cfg);
+        $apkPath = get_releases_dir($cfg) . DIRECTORY_SEPARATOR . 'Skladisce-latest.apk';
+        if ($rel === null || !is_file($apkPath)) {
+            json_error('Na strežniku še ni objavljene različice APK.', 404);
+        }
+        $fname = preg_replace('/[^0-9A-Za-z._-]+/', '-', (string) ($rel['fileName'] ?? 'Skladisce.apk'));
+        header('Content-Type: application/vnd.android.package-archive');
+        header('Content-Disposition: attachment; filename="' . $fname . '"');
+        header('Content-Length: ' . filesize($apkPath));
+        header('X-APK-SHA256: ' . (string) ($rel['sha256'] ?? ''));
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+        readfile($apkPath);
+        exit;
+    }
+
+    if ($action === 'admin_delete_release' && $method === 'POST') {
+        require_auth($pdo, $cfg, true, true, $body);
+        $dir = get_releases_dir($cfg);
+        @unlink($dir . DIRECTORY_SEPARATOR . 'Skladisce-latest.apk');
+        @unlink($dir . DIRECTORY_SEPARATOR . 'Skladisce-latest.apk.part');
+        @unlink($dir . DIRECTORY_SEPARATOR . 'release.json');
+        @rmdir($dir);
+        json_ok(['message' => 'Objavljeni APK je bil odstranjen s strežnika.']);
     }
 
     json_error('Neznana API akcija ali napačna HTTP metoda.', 404);

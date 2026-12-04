@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import si.skladisce.app.cloud.CloudApiClient
@@ -205,6 +206,130 @@ class CloudSyncMergeTest {
         assertEquals(2, dao.getAllBarcodes().size)
         assertEquals("3618930", repo.findBarcode("5709386189999")?.sku)
     }
+
+    @Test
+    fun `multiple barcodes from different production batches map cleanly to identical sku and box`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        dao.upsertArticle(ArticleEntity("3618930", "Predalnik LIMFJORDEN", boxTotal = 2, lastUpdated = "2026-12-01T08:00:00.000Z"))
+
+        repo.pairBarcode("5708294000001", "3618930", boxNum = 2, label = "Proizvajalec A")
+        repo.pairBarcode("5708294888999", "3618930", boxNum = 2, label = "Proizvajalec B")
+        repo.pairBarcode("4009999111222", "3618930", boxNum = 2, label = "Nova serija")
+
+        val box2Barcodes = dao.getBarcodesForSku("3618930").filter { it.boxNum == 2 }
+        assertEquals(3, box2Barcodes.size)
+        assertEquals("3618930", repo.findBarcode("5708294000001")?.sku)
+        assertEquals("3618930", repo.findBarcode("5708294888999")?.sku)
+        assertEquals("3618930", repo.findBarcode("4009999111222")?.sku)
+
+        // Premik ene kode iz 1/2 na 2/2 ohrani vse ostale kode na tej škatli
+        repo.pairBarcode("4009999111222", "3618930", boxNum = 1, label = "Premaknjena")
+        assertEquals(1, repo.findBarcode("4009999111222")?.boxNum)
+        assertEquals(2, dao.getBarcodesForSku("3618930").count { it.boxNum == 2 })
+
+        // Vse 3 kode se izvozijo v JSON za sinhronizacijo
+        val json = repo.exportBackupJson()
+        val targetDao = InMemoryWarehouseDao()
+        val targetRepo = WarehouseRepository(targetDao, SyncPrefs(InMemorySharedPreferences()))
+        val stats = targetRepo.mergeSyncPayloadJson(json, fromCloudSync = true)
+        assertEquals(3, stats.addedArticles + stats.updatedRecords + targetDao.getAllBarcodes().size - (stats.addedArticles + stats.updatedRecords))
+        assertEquals(3, targetDao.getAllBarcodes().size)
+    }
+
+    @Test
+    fun `initializeAppDatabase keeps catalog empty without auto demo data`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        repo.initializeAppDatabase()
+
+        assertEquals(0, dao.getArticleCount())
+        assertEquals(0, dao.getAllStocks().size)
+        assertEquals(0, dao.getAllLogs().size)
+        assertEquals(3, dao.getAllWarehouses().size)
+        assertTrue(prefs.isInitialSeedDone)
+    }
+
+    @Test
+    fun `clearAllWarehouseData wipes all data tables preserves default warehouses and tracks wipe timestamp`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+        repo.initializeAppDatabase()
+
+        dao.upsertArticle(ArticleEntity("3618930", "Predalnik LIMFJORDEN", boxTotal = 2, lastUpdated = "2026-12-01T08:00:00.000Z"))
+        dao.upsertStock(
+            StockLocationEntity(
+                id = "3618930_b1_Regal P-04",
+                sku = "3618930",
+                boxNum = 1,
+                shelf = "Regal P-04",
+                warehouse = "spodnje",
+                count = 4,
+                isPrimary = true,
+                lastUpdated = "2026-12-01T08:00:00.000Z"
+            )
+        )
+        repo.pairBarcode("5708294361893", "3618930", boxNum = 1, label = "EAN")
+        dao.upsertMixedBox(
+            MixedBoxEntity(
+                boxId = "mb_1",
+                boxNumber = "MIX-01",
+                warehouse = "zgornje",
+                shelf = "Regal M-1",
+                notes = "",
+                totalItems = 1,
+                itemsJson = "[]",
+                createdAt = "2026-12-01T08:00:00.000Z",
+                updatedAt = "2026-12-01T08:00:00.000Z"
+            )
+        )
+        dao.upsertReplenishment(
+            ReplenishmentEntity(
+                sku = "3618930",
+                name = "Predalnik",
+                neededQty = 1,
+                currentShelfQty = 0,
+                targetShelf = "Police",
+                warehouse = "trgovina",
+                sourceLocation = "Regal P-04",
+                status = "pending",
+                createdAt = "2026-12-01T08:00:00.000Z"
+            )
+        )
+        dao.upsertReceivingSession(
+            ReceivingSessionEntity(
+                id = "rec_1",
+                name = "Prevzem",
+                warehouse = "spodnje",
+                active = true,
+                startedAt = "2026-12-01T08:00:00.000Z",
+                finishedAt = null,
+                initialStockJson = "{}",
+                entriesJson = "[]"
+            )
+        )
+
+        val wipeTs = "2026-12-04T20:00:00.000Z"
+        repo.clearAllWarehouseData(wipeTimestamp = wipeTs, notifyRemote = false)
+
+        assertEquals(0, dao.getArticleCount())
+        assertEquals(0, dao.getAllStocks().size)
+        assertEquals(0, dao.getAllBarcodes().size)
+        assertEquals(0, dao.getAllLogs().size)
+        assertEquals(0, dao.getAllMixedBoxes().size)
+        assertEquals(0, dao.getAllReplenishments().size)
+        assertEquals(0, dao.getAllReceivingSessions().size)
+        assertEquals(3, dao.getAllWarehouses().size)
+        assertEquals(wipeTs, prefs.lastKnownWipeAt)
+        assertFalse(prefs.pendingCloudSync)
+        assertEquals(0, prefs.pendingCloudCount)
+        assertTrue(repo.getCloudSyncPayloadJson().contains("\"clientLastWipeAt\":\"$wipeTs\""))
+    }
 }
 
 private class InMemorySharedPreferences : SharedPreferences {
@@ -304,6 +429,7 @@ private class InMemoryWarehouseDao : WarehouseDao {
     override suspend fun deleteWarehouse(id: String) { warehouses.remove(id) }
     override suspend fun upsertMixedBox(box: MixedBoxEntity) { mixedBoxes[box.boxId] = box }
     override suspend fun deleteMixedBox(boxId: String) { mixedBoxes.remove(boxId) }
+    override suspend fun clearMixedBoxes() { mixedBoxes.clear() }
     override suspend fun upsertReplenishment(rep: ReplenishmentEntity): Long {
         val id = if (rep.id > 0) rep.id else repSeq++
         reps[id] = rep.copy(id = id)
@@ -311,8 +437,10 @@ private class InMemoryWarehouseDao : WarehouseDao {
     }
     override suspend fun deleteReplenishment(id: Long) { reps.remove(id) }
     override suspend fun clearCompletedReplenishments() { reps.entries.removeIf { it.value.status == "completed" } }
+    override suspend fun clearReplenishments() { reps.clear() }
     override suspend fun upsertReceivingSession(session: ReceivingSessionEntity) { receiving[session.id] = session }
     override suspend fun deleteReceivingSession(id: String) { receiving.remove(id) }
+    override suspend fun clearReceivingSessions() { receiving.clear() }
     override suspend fun deactivateAllReceivingSessions() {
         receiving.replaceAll { _, v -> v.copy(active = false) }
     }
@@ -323,5 +451,6 @@ private class InMemoryWarehouseDao : WarehouseDao {
     override suspend fun upsertBarcode(entity: ArticleBarcodeEntity) { barcodes[entity.barcode] = entity }
     override suspend fun deleteBarcode(barcode: String) { barcodes.remove(barcode) }
     override suspend fun deleteBarcodesForSku(sku: String) { barcodes.entries.removeIf { it.value.sku == sku } }
+    override suspend fun clearBarcodes() { barcodes.clear() }
     override suspend fun runInTransaction(block: suspend () -> Unit) { block() }
 }

@@ -112,10 +112,11 @@ function get_sync_meta_info(PDO $pdo): array
     foreach ($rows as $r) {
         $map[$r['meta_key']] = $r['meta_value'];
     }
-    $ver       = max(1, (int) ($map['db_version'] ?? 1));
-    $lastLogId = (string) ($map['last_log_id'] ?? 'srv_init');
-    $lastAt    = (string) ($map['last_sync_at'] ?? iso_now());
-    $hash      = fnv1a32("SRV_v{$ver}_{$lastLogId}");
+    $ver        = max(1, (int) ($map['db_version'] ?? 1));
+    $lastLogId  = (string) ($map['last_log_id'] ?? 'srv_init');
+    $lastAt     = (string) ($map['last_sync_at'] ?? iso_now());
+    $lastWipeAt = (string) ($map['last_wipe_at'] ?? '');
+    $hash       = fnv1a32("SRV_v{$ver}_{$lastLogId}");
     return [
         'deviceId'   => 'SRV',
         'dbVersion'  => $ver,
@@ -123,6 +124,7 @@ function get_sync_meta_info(PDO $pdo): array
         'hashHex'    => hash_hex_from_int($hash),
         'serverTime' => iso_now(),
         'lastSyncAt' => $lastAt,
+        'lastWipeAt' => $lastWipeAt,
     ];
 }
 
@@ -461,6 +463,7 @@ function build_sync_payload(PDO $pdo, bool $includeAllLogs = false): array
         'stateHash'         => $meta['stateHash'],
         'hashHex'           => $meta['hashHex'],
         'serverTime'        => $meta['serverTime'],
+        'lastWipeAt'        => $meta['lastWipeAt'],
         'exportedAt'        => $meta['serverTime'],
         'warehouses'        => $whOut,
         'articles'          => $artOut,
@@ -476,10 +479,31 @@ function build_sync_payload(PDO $pdo, bool $includeAllLogs = false): array
 /**
  * Združi prihajajoči JSON paket s strežniško bazo (LWW + varni CRDT delta brez podvajanja).
  */
-function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'): array
+function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync', bool $ignoreWipeCutoff = false): array
 {
     $now              = iso_now();
+    $serverMeta       = get_sync_meta_info($pdo);
+    $serverWipeMs     = parse_iso_millis($serverMeta['lastWipeAt'] ?? '');
     $clientLastSyncMs = parse_iso_millis(isset($payload['clientLastSyncAt']) ? (string) $payload['clientLastSyncAt'] : null);
+    $clientWipeMs     = parse_iso_millis(isset($payload['clientLastWipeAt']) ? (string) $payload['clientLastWipeAt'] : null);
+    $clientBeforeWipe = (!$ignoreWipeCutoff && $serverWipeMs > 0 && $clientWipeMs < $serverWipeMs);
+
+    // Če je bila strežniška baza izbrisana po zadnji sinhronizaciji klienta, prezri star pred-izbrisni paket
+    if ($clientBeforeWipe && $clientLastSyncMs > 0 && $clientLastSyncMs < $serverWipeMs) {
+        return [
+            'addedArticles'        => 0,
+            'updatedRecords'       => 0,
+            'addedLogs'            => 0,
+            'mixedBoxes'           => 0,
+            'replenishments'       => 0,
+            'warehouses'           => 0,
+            'receivingSessions'    => 0,
+            'barcodes'             => 0,
+            'wipedSinceClientSync' => true,
+            'syncMeta'             => $serverMeta,
+        ];
+    }
+
     $addedArticles    = 0;
     $updatedRecords   = 0;
     $addedLogs        = 0;
@@ -497,6 +521,9 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
         }
         $ts = trim((string) ($l['timestamp'] ?? ''));
         if ($ts === '') {
+            continue;
+        }
+        if ($clientBeforeWipe && parse_iso_millis($ts) <= $serverWipeMs) {
             continue;
         }
         $sku        = trim((string) ($l['sku'] ?? ''));
@@ -547,7 +574,11 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             if ($sku === '') {
                 continue;
             }
-            $incUpdated = trim((string) ($a['lastUpdated'] ?? '')) ?: $now;
+            $rawUpdated = trim((string) ($a['lastUpdated'] ?? ''));
+            if ($clientBeforeWipe && parse_iso_millis($rawUpdated) <= $serverWipeMs) {
+                continue;
+            }
+            $incUpdated = $rawUpdated !== '' ? $rawUpdated : $now;
             $stmtGetArt->execute([$sku]);
             $ex = $stmtGetArt->fetch();
 
@@ -610,8 +641,15 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             $wh         = trim((string) ($st['warehouse'] ?? '')) ?: infer_warehouse_from_shelf($shelf);
             $boxId      = isset($st['boxId']) && trim((string) $st['boxId']) !== '' ? trim((string) $st['boxId']) : null;
             $incCount   = max(0, (int) ($st['count'] ?? 0));
-            $incUpdated = trim((string) ($st['lastUpdated'] ?? '')) ?: $now;
-            $incTsMs    = parse_iso_millis($incUpdated);
+            $rawUpdated = trim((string) ($st['lastUpdated'] ?? ''));
+            $incTsMs    = parse_iso_millis($rawUpdated);
+            if ($clientBeforeWipe && $incTsMs <= $serverWipeMs) {
+                continue;
+            }
+            $incUpdated = $rawUpdated !== '' ? $rawUpdated : $now;
+            if ($incTsMs === 0) {
+                $incTsMs = parse_iso_millis($incUpdated);
+            }
 
             $stmtGetStock->execute([$id]);
             $ex = $stmtGetStock->fetch();
@@ -683,8 +721,14 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             if ($boxId === '') {
                 continue;
             }
-            $createdAt = trim((string) ($m['createdAt'] ?? '')) ?: $now;
-            $updatedAt = trim((string) ($m['updatedAt'] ?? '')) ?: $createdAt;
+            $rawCreated = trim((string) ($m['createdAt'] ?? ''));
+            $rawUpdated = trim((string) ($m['updatedAt'] ?? ''));
+            $recTsMs    = max(parse_iso_millis($rawUpdated), parse_iso_millis($rawCreated));
+            if ($clientBeforeWipe && $recTsMs <= $serverWipeMs) {
+                continue;
+            }
+            $createdAt = $rawCreated !== '' ? $rawCreated : $now;
+            $updatedAt = $rawUpdated !== '' ? $rawUpdated : $createdAt;
             $itemsJson = json_encode($m['items'] ?? [], JSON_UNESCAPED_UNICODE);
             if (!is_string($itemsJson)) {
                 $itemsJson = '[]';
@@ -720,9 +764,15 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             if ($sku === '') {
                 continue;
             }
-            $incId      = (int) ($r['id'] ?? 0);
-            $incStatus  = trim((string) ($r['status'] ?? '')) ?: 'pending';
-            $incCreated = trim((string) ($r['createdAt'] ?? '')) ?: $now;
+            $incId       = (int) ($r['id'] ?? 0);
+            $incStatus   = trim((string) ($r['status'] ?? '')) ?: 'pending';
+            $rawCreated  = trim((string) ($r['createdAt'] ?? ''));
+            $rawComp     = trim((string) ($r['completedAt'] ?? ''));
+            $repTsMs     = max(parse_iso_millis($rawCreated), parse_iso_millis($rawComp));
+            if ($clientBeforeWipe && $repTsMs <= $serverWipeMs) {
+                continue;
+            }
+            $incCreated  = $rawCreated !== '' ? $rawCreated : $now;
             $targetShelf = trim((string) ($r['targetShelf'] ?? '')) ?: 'Prodajne police';
 
             $existing = null;
@@ -778,6 +828,12 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             if ($rsId === '') {
                 continue;
             }
+            $rawStarted  = trim((string) ($rs['startedAt'] ?? ''));
+            $rawFinished = isset($rs['finishedAt']) ? trim((string) $rs['finishedAt']) : '';
+            $recTsMs     = max(parse_iso_millis($rawStarted), parse_iso_millis($rawFinished));
+            if ($clientBeforeWipe && $recTsMs <= $serverWipeMs) {
+                continue;
+            }
             $incActive   = !empty($rs['active']) ? 1 : 0;
             $incBoxes    = max(0, (int) ($rs['totalBoxes'] ?? 0));
             $incInitJson = isset($rs['initialStockJson']) && is_string($rs['initialStockJson'])
@@ -825,7 +881,11 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             if ($code === '' || $sku === '') {
                 continue;
             }
-            $createdAt = trim((string) ($bc['createdAt'] ?? '')) ?: $now;
+            $rawCreated = trim((string) ($bc['createdAt'] ?? ''));
+            if ($clientBeforeWipe && parse_iso_millis($rawCreated) <= $serverWipeMs) {
+                continue;
+            }
+            $createdAt = $rawCreated !== '' ? $rawCreated : $now;
             $stmtGetBc->execute([$code]);
             $ex = $stmtGetBc->fetch();
             if (!$ex || parse_iso_millis($createdAt) >= parse_iso_millis((string) $ex['created_at'])) {
@@ -857,6 +917,9 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
             }
             $ts = trim((string) ($l['timestamp'] ?? ''));
             if ($ts === '') {
+                continue;
+            }
+            if ($clientBeforeWipe && parse_iso_millis($ts) <= $serverWipeMs) {
                 continue;
             }
             $sku        = trim((string) ($l['sku'] ?? ''));
@@ -927,15 +990,16 @@ function merge_sync_payload(PDO $pdo, array $payload, string $actorName = 'sync'
     }
 
     return [
-        'addedArticles'     => $addedArticles,
-        'updatedRecords'    => $updatedRecords,
-        'addedLogs'         => $addedLogs,
-        'mixedBoxes'        => $mixedCount,
-        'replenishments'    => $repCount,
-        'warehouses'        => $warehousesCount,
-        'receivingSessions' => $receivingCount,
-        'barcodes'          => $barcodesCount,
-        'syncMeta'          => $meta,
+        'addedArticles'        => $addedArticles,
+        'updatedRecords'       => $updatedRecords,
+        'addedLogs'            => $addedLogs,
+        'mixedBoxes'           => $mixedCount,
+        'replenishments'       => $repCount,
+        'warehouses'           => $warehousesCount,
+        'receivingSessions'    => $receivingCount,
+        'barcodes'             => $barcodesCount,
+        'wipedSinceClientSync' => false,
+        'syncMeta'             => $meta,
     ];
 }
 

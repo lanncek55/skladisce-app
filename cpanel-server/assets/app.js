@@ -26,6 +26,7 @@
         adminUsers: [],
         adminTokens: [],
         securityLog: null,
+        appRelease: null,
 
         // Izdaja
         dispatchQuery: '',
@@ -481,6 +482,10 @@
         state.barcodes = res.items || [];
     }
 
+    async function loadAppRelease() {
+        state.appRelease = await api('app_update_check', { params: { currentVersionCode: 0 } });
+    }
+
     async function loadAdminUsers() {
         if (!state.user || state.user.role !== 'admin') return;
         const [uRes, secRes] = await Promise.all([api('admin_users'), api('admin_security_log')]);
@@ -494,7 +499,10 @@
         if (state.activeTab === 'pregled') await loadDashboard();
         else if (state.activeTab === 'police') await loadPoliceData();
         else if (state.activeTab === 'premiki') await loadLogs();
-        else if (state.activeTab === 'uporabniki') await loadAdminUsers();
+        else if (state.activeTab === 'uporabniki') {
+            await loadAppRelease();
+            if (state.user?.role === 'admin') await loadAdminUsers();
+        }
     }
 
     function startBackgroundPolling() {
@@ -505,7 +513,19 @@
                 const st = await api('sync_status');
                 const prevVer = state.syncMeta ? Number(state.syncMeta.dbVersion) : 0;
                 const newVer = Number(st.dbVersion || 0);
-                if (prevVer > 0 && newVer > prevVer) {
+                const prevWipeAt = state.syncMeta?.lastWipeAt || '';
+                const remoteWiped = Boolean(st.lastWipeAt && st.lastWipeAt !== prevWipeAt);
+                if (remoteWiped) {
+                    state.auditMap = {};
+                    state.auditNote = '';
+                    clearAuditDraft();
+                    state.dispatchCart = [];
+                    state.syncMeta = st;
+                    await refreshActiveData();
+                    updateTopBarMeta();
+                    renderTabContent();
+                    showToast('Baza je bila izbrisana s strani skrbnika.');
+                } else if (prevVer > 0 && newVer > prevVer) {
                     const hasDirtyAudit = Object.values(state.auditMap).some((r) => r.isCounted);
                     if (state.activeTab === 'inventura' && hasDirtyAudit) {
                         state.syncDirtyNotice = true;
@@ -676,14 +696,6 @@
     }
 
     // --- TAB 1: PREGLED (DASHBOARD) ---
-    async function seedDemoAndReload() {
-        const res = await api('admin_seed_demo', { method: 'POST', body: {} });
-        await Promise.all([loadInventory(), loadDashboard()]);
-        updateTopBarMeta();
-        showToast(`Naloženih ${res.seededArticles} vzorčnih artiklov in ${res.seededBarcodes} črtnih kod.`);
-        renderTabContent();
-    }
-
     function renderPregledTab(container) {
         const d = state.dashboard;
         const k = (d && d.kpis) || {
@@ -696,14 +708,12 @@
             pendingReplenishCount: 0,
             mixedBoxesCount: 0,
         };
-        const isAdmin = state.user?.role === 'admin';
         const emptyOnboarding = k.articlesCount === 0 ? `
             <div class="empty-hero">
                 <h2 style="margin:0 0 6px;">Skladišče je še prazno</h2>
                 <p class="muted" style="margin:0 0 14px;">Sinhroniziraj zalogo iz Android aplikacije ali začni neposredno v spletnem portalu.</p>
                 <div class="row-gap" style="justify-content:center;">
                     <button type="button" class="btn btn-primary" id="btnDashAddArticle">+ Dodaj prvi artikel</button>
-                    ${isAdmin ? '<button type="button" class="btn btn-success" id="btnDashSeedDemo">Naloži vzorčne podatke (Demo)</button>' : ''}
                 </div>
             </div>
         ` : '';
@@ -901,14 +911,6 @@
         document.getElementById('btnDashNewArt')?.addEventListener('click', () => openArticleEditModal(null));
         document.getElementById('btnDashAddArticle')?.addEventListener('click', () => openArticleEditModal(null));
         document.getElementById('btnDashBarcodes')?.addEventListener('click', () => openBarcodeManagerModal());
-        document.getElementById('btnDashSeedDemo')?.addEventListener('click', () => {
-            openConfirmModal({
-                title: 'Naloži vzorčne podatke?',
-                message: 'Na strežnik bo dodanih 13 vzorčnih artiklov, privzeta skladišča in 3 črtne kode za testiranje.',
-                confirmLabel: 'Naloži Demo',
-                onConfirm: seedDemoAndReload,
-            });
-        });
         document.getElementById('btnDashScanLookup')?.addEventListener('click', () => {
             openCameraScanner({
                 title: 'Skeniraj kodo za vpogled v artikel',
@@ -2645,6 +2647,65 @@
         });
     }
 
+    function openWipeDatabaseModal() {
+        openModal({
+            title: '⚠️ Izbriši celotno bazo?',
+            subtitle: 'Strežnik in vse povezane naprave',
+            small: true,
+            bodyHtml: `
+                <form id="wipeDbForm">
+                    <div class="error-box" style="margin-bottom:12px;">
+                        To nepovratno izbriše <strong>vse artikle, zaloge na regalih, črtne kode, zgodovino premikov, mešane škatle, dopolnitve in prevzeme</strong> na strežniku ter samodejno na vseh Android napravah ob naslednji sinhronizaciji. Uporabniški računi in skladišča ostanejo.
+                    </div>
+                    <div id="wipeDbErr" class="error-box" hidden style="margin-bottom:10px;"></div>
+                    <div class="field">
+                        <label for="wipeAdminPassword">Za potrditev vnesi geslo skrbnika (@${esc(state.user?.username || 'admin')})</label>
+                        <input id="wipeAdminPassword" type="password" autocomplete="current-password" required placeholder="Geslo skrbnika">
+                    </div>
+                    <div class="row-gap" style="justify-content:flex-end;">
+                        <button type="button" class="btn" id="btnWipeCancel">Prekliči</button>
+                        <button type="submit" class="btn btn-danger" id="btnWipeSubmit">Izbriši celotno bazo</button>
+                    </div>
+                </form>
+            `,
+            onMount: () => {
+                document.getElementById('btnWipeCancel')?.addEventListener('click', closeModal);
+                document.getElementById('wipeAdminPassword')?.focus();
+                document.getElementById('wipeDbForm')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const errEl = document.getElementById('wipeDbErr');
+                    const btn = document.getElementById('btnWipeSubmit');
+                    const password = document.getElementById('wipeAdminPassword').value;
+                    if (!password) return;
+                    if (errEl) {
+                        errEl.textContent = '';
+                        errEl.hidden = true;
+                    }
+                    if (btn) btn.disabled = true;
+                    try {
+                        const res = await api('admin_wipe_database', { method: 'POST', body: { password } });
+                        state.auditMap = {};
+                        state.auditNote = '';
+                        clearAuditDraft();
+                        state.dispatchCart = [];
+                        if (res.syncMeta) state.syncMeta = res.syncMeta;
+                        await Promise.all([loadInventory(), loadDashboard(), loadLogs(), loadPoliceData()]);
+                        closeModal();
+                        updateTopBarMeta();
+                        renderTabContent();
+                        showToast('Celotna baza je bila uspešno izbrisana.');
+                    } catch (err) {
+                        if (errEl) {
+                            errEl.textContent = err.message || 'Napačno geslo ali napaka strežnika.';
+                            errEl.hidden = false;
+                        }
+                        if (btn) btn.disabled = false;
+                    }
+                });
+            },
+        });
+    }
+
     function renderUporabnikiTab(container) {
         const isAdmin = state.user?.role === 'admin';
         const sec = state.securityLog || { events: [], failedLast24h: 0, activeTokensCount: 0 };
@@ -2682,11 +2743,10 @@
                 </div>
 
                 <div class="card">
-                    <h2 class="card-title" style="margin-bottom:12px;">Varnostna kopija &amp; Demo</h2>
-                    <p class="muted" style="margin-top:0;">Izvoz ali uvoz celotne sinhronizacijske baze (JSON) ter vzorčni podatki.</p>
+                    <h2 class="card-title" style="margin-bottom:12px;">Varnostna kopija (JSON)</h2>
+                    <p class="muted" style="margin-top:0;">Izvoz ali uvoz celotne sinhronizacijske baze (JSON).</p>
                     <div class="row-gap" style="margin-bottom:12px;">
                         <a class="btn" href="api.php?action=backup_download&amp;download=1">Prenesi JSON kopijo</a>
-                        <button type="button" class="btn" id="btnSeedDemoUsr">Naloži vzorčne podatke</button>
                     </div>
                     <div class="field">
                         <label for="backupFileInput">Uvozi JSON varnostno kopijo (LWW spojitev)</label>
@@ -2766,7 +2826,70 @@
                     </table>
                 </div>
             </div>
+            <div class="card" style="border:1px solid rgba(239,68,68,.45);">
+                <div class="card-head">
+                    <div>
+                        <h2 class="card-title" style="color:var(--danger);margin-bottom:4px;">⚠️ Brisanje celotne baze (Strežnik &amp; naprave)</h2>
+                        <p class="muted" style="margin:0;">Nepovratno izbriše vse artikle, zaloge, črtne kode, dnevnike premikov, mešane škatle, dopolnitve in prevzeme ter jih ob naslednji sinhronizaciji izbriše tudi iz povezanih telefonov. Uporabniki in skladišča ostanejo.</p>
+                    </div>
+                    <button type="button" class="btn btn-danger" id="btnOpenWipeDbModal">Izbriši celotno bazo...</button>
+                </div>
+            </div>
         ` : '';
+
+        const relInfo = state.appRelease;
+        const rel = relInfo && relInfo.hasRelease ? relInfo.release : null;
+        const otaCardHtml = `
+            <div class="card">
+                <div class="card-head">
+                    <h2 class="card-title">📱 Android aplikacija &amp; OTA posodobitve</h2>
+                    ${rel ? `<span class="pill ok">Najnovejša: v${esc(rel.versionName)} (${rel.versionCode})</span>` : '<span class="pill warn">Ni objavljenega APK</span>'}
+                </div>
+                ${rel ? `
+                    <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
+                        <div>
+                            <div><strong>${esc(rel.fileName)}</strong> · ${(rel.sizeBytes / 1048576).toFixed(1)} MB${rel.mandatory ? ' · <span class="pill danger">Obvezna</span>' : ''}</div>
+                            <div class="muted">Objavljeno: ${esc(fmtDateTime(rel.uploadedAt))} · SHA-256: <code>${esc(String(rel.sha256 || '').slice(0, 16))}…</code></div>
+                            ${rel.changelog ? `<div style="margin-top:4px;">${esc(rel.changelog)}</div>` : ''}
+                        </div>
+                        <div class="row-gap">
+                            <a class="btn btn-primary btn-sm" href="api.php?action=app_update_download">Prenesi APK</a>
+                            ${isAdmin ? '<button type="button" class="btn btn-danger btn-sm" id="btnDeleteRelease">Odstrani APK</button>' : ''}
+                        </div>
+                    </div>
+                ` : '<p class="muted" style="margin-top:0;">Na strežniku še ni naloženega APK paketa za samodejno posodabljanje telefonov.</p>'}
+                ${isAdmin ? `
+                    <form id="otaUploadForm" style="border-top:1px solid var(--border);padding-top:12px;margin-top:8px;">
+                        <div class="muted" style="font-weight:700;margin-bottom:8px;">Objavi novo različico Skladisce.apk (največ 64 MB)</div>
+                        <div class="form-grid-2">
+                            <div class="field">
+                                <label for="otaVerCode">Version Code (celo število)</label>
+                                <input id="otaVerCode" type="number" min="1" required value="${rel ? (Number(rel.versionCode) + 1) : 3}">
+                            </div>
+                            <div class="field">
+                                <label for="otaVerName">Version Name (npr. 2.1.0)</label>
+                                <input id="otaVerName" type="text" required value="2.1.0" maxlength="40">
+                            </div>
+                        </div>
+                        <div class="field">
+                            <label for="otaChangelog">Opis novosti</label>
+                            <input id="otaChangelog" type="text" placeholder="npr. Podpora za samodejne posodobitve in manjši APK">
+                        </div>
+                        <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+                            <input id="otaApkFile" type="file" accept=".apk,application/vnd.android.package-archive" required style="flex:1;min-width:200px;">
+                            <label class="row-gap muted" style="cursor:pointer;">
+                                <input type="checkbox" id="otaMandatory" style="width:auto;"> Obvezna posodobitev
+                            </label>
+                        </div>
+                        <div id="otaUpProgWrap" hidden style="margin-bottom:8px;">
+                            <div class="muted" id="otaUpProgText">Nalagam APK...</div>
+                            <div class="progress-track"><div class="progress-fill" id="otaUpProgFill" style="width:0%"></div></div>
+                        </div>
+                        <button type="submit" class="btn btn-success btn-sm" id="btnOtaUpload">Objavi OTA različico</button>
+                    </form>
+                ` : ''}
+            </div>
+        `;
 
         container.innerHTML = `
             <div class="card">
@@ -2783,6 +2906,7 @@
                     <button type="submit" class="btn btn-primary">Posodobi moje geslo</button>
                 </form>
             </div>
+            ${otaCardHtml}
             ${adminHtml}
         `;
 
@@ -2821,14 +2945,7 @@
             }
         });
 
-        document.getElementById('btnSeedDemoUsr')?.addEventListener('click', () => {
-            openConfirmModal({
-                title: 'Naloži vzorčne podatke?',
-                message: 'Dodanih bo 13 vzorčnih artiklov, skladišča in 3 črtne kode.',
-                confirmLabel: 'Naloži Demo',
-                onConfirm: seedDemoAndReload,
-            });
-        });
+        document.getElementById('btnOpenWipeDbModal')?.addEventListener('click', openWipeDatabaseModal);
 
         document.getElementById('btnRevokeAllTokens')?.addEventListener('click', () => {
             openConfirmModal({
@@ -2887,6 +3004,71 @@
                 showToast(err.message || 'Neveljaven JSON.', 'err');
             }
         });
+
+        document.getElementById('btnDeleteRelease')?.addEventListener('click', () => {
+            openConfirmModal({
+                title: 'Odstrani objavljeni APK?',
+                message: 'Telefoni ne bodo več prejemali te OTA posodobitve, dokler ne naložiš nove različice.',
+                confirmLabel: 'Odstrani',
+                danger: true,
+                onConfirm: async () => {
+                    await api('admin_delete_release', { method: 'POST', body: {} });
+                    await loadAppRelease();
+                    showToast('Objavljeni APK odstranjen.');
+                    renderTabContent();
+                },
+            });
+        });
+
+        document.getElementById('otaUploadForm')?.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const file = document.getElementById('otaApkFile')?.files?.[0];
+            if (!file) return;
+            const btn = document.getElementById('btnOtaUpload');
+            const pWrap = document.getElementById('otaUpProgWrap');
+            const pTxt = document.getElementById('otaUpProgText');
+            const pFill = document.getElementById('otaUpProgFill');
+            if (btn) btn.disabled = true;
+            if (pWrap) pWrap.hidden = false;
+
+            const fd = new FormData();
+            fd.append('apk', file);
+            fd.append('versionCode', document.getElementById('otaVerCode').value.trim());
+            fd.append('versionName', document.getElementById('otaVerName').value.trim());
+            fd.append('changelog', document.getElementById('otaChangelog').value.trim());
+            fd.append('mandatory', document.getElementById('otaMandatory').checked ? '1' : '0');
+
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', 'api.php?action=admin_upload_release', true);
+            xhr.withCredentials = true;
+            if (state.csrfToken) xhr.setRequestHeader('X-CSRF-Token', state.csrfToken);
+            xhr.upload.onprogress = (ev) => {
+                if (ev.lengthComputable && pFill && pTxt) {
+                    const pct = Math.round((ev.loaded / ev.total) * 100);
+                    pFill.style.width = `${pct}%`;
+                    pTxt.textContent = `Prenašam APK na strežnik: ${pct}%`;
+                }
+            };
+            xhr.onload = async () => {
+                if (btn) btn.disabled = false;
+                let parsed = {};
+                try { parsed = JSON.parse(xhr.responseText); } catch { /* ignore */ }
+                if (xhr.status >= 200 && xhr.status < 300 && parsed.ok !== false) {
+                    await loadAppRelease();
+                    showToast(`APK v${parsed.release?.versionName || ''} uspešno objavljen za OTA.`);
+                    renderTabContent();
+                } else {
+                    if (pWrap) pWrap.hidden = true;
+                    showToast(parsed.error || `Napaka nalaganja (${xhr.status}).`, 'err');
+                }
+            };
+            xhr.onerror = () => {
+                if (btn) btn.disabled = false;
+                if (pWrap) pWrap.hidden = true;
+                showToast('Omrežna napaka med nalaganjem APK.', 'err');
+            };
+            xhr.send(fd);
+        });
     }
 
     // --- SHELL & ROUTING ---
@@ -2900,7 +3082,13 @@
             if (tab === 'pregled') { await loadDashboard(); renderTabContent(); }
             if (tab === 'police') { await loadPoliceData(); renderTabContent(); }
             if (tab === 'premiki') { await loadLogs(); renderTabContent(); }
-            if (tab === 'uporabniki' && state.user?.role === 'admin') { await loadAdminUsers(); renderTabContent(); }
+            if (tab === 'uporabniki') {
+                await Promise.all([
+                    loadAppRelease(),
+                    state.user?.role === 'admin' ? loadAdminUsers() : Promise.resolve(),
+                ]);
+                renderTabContent();
+            }
         } catch (err) {
             showToast(err.message, 'err');
         }

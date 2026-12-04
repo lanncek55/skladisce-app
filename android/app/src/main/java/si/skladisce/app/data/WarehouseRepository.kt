@@ -119,11 +119,7 @@ class WarehouseRepository(
     suspend fun initializeAppDatabase() {
         DemoCatalogSeeder.ensureDefaultWarehouses(dao)
         if (!prefs.isInitialSeedDone) {
-            if (dao.getArticleCount() == 0) {
-                DemoCatalogSeeder.seedDemoData(dao, prefs.getDeviceId())
-            }
             prefs.isInitialSeedDone = true
-            notifyMutated()
         }
     }
 
@@ -1104,35 +1100,30 @@ class WarehouseRepository(
         dao.deleteWarehouse(id)
     }
 
-    suspend fun seedDemoData() {
-        DemoCatalogSeeder.seedDemoData(dao, prefs.getDeviceId())
-        prefs.isInitialSeedDone = true
-        notifyMutated()
-    }
-
     suspend fun clearLogs() {
         dao.clearLogs()
     }
 
-    suspend fun clearAllItems() {
-        val now = WarehouseBusinessLogic.isoNow()
+    suspend fun clearAllWarehouseData(wipeTimestamp: String? = null, notifyRemote: Boolean = false) {
         dao.runInTransaction {
             dao.clearArticles()
             dao.clearStocks()
-            dao.insertLog(
-                MovementLogEntity(
-                    sku = "SYS-CLEAR",
-                    itemName = "Baza artiklov izpraznjena",
-                    changeType = "delete",
-                    changeAmount = 0,
-                    resultingQty = 0,
-                    note = "Izbris vseh artiklov in lokacij iz skladišča",
-                    deviceId = prefs.getDeviceId(),
-                    timestamp = now
-                )
-            )
+            dao.clearBarcodes()
+            dao.clearLogs()
+            dao.clearMixedBoxes()
+            dao.clearReplenishments()
+            dao.clearReceivingSessions()
+            DemoCatalogSeeder.ensureDefaultWarehouses(dao)
         }
-        notifyMutated()
+        if (!wipeTimestamp.isNullOrBlank()) {
+            prefs.lastKnownWipeAt = wipeTimestamp
+        }
+        if (notifyRemote) {
+            notifyMutated()
+        } else {
+            prefs.clearCloudPending()
+            _syncHeader.value = prefs.bumpMutationVersion()
+        }
     }
 
     suspend fun deduplicateItems(): Int {
@@ -1177,6 +1168,10 @@ class WarehouseRepository(
         val lastSync = prefs.lastCloudSyncAt
         if (lastSync.isNotBlank()) {
             root.addProperty("clientLastSyncAt", lastSync)
+        }
+        val lastWipe = prefs.lastKnownWipeAt
+        if (lastWipe.isNotBlank()) {
+            root.addProperty("clientLastWipeAt", lastWipe)
         }
         return gson.toJson(root)
     }
@@ -1712,21 +1707,6 @@ class WarehouseRepository(
         onDatabaseMutated?.invoke(next)
     }
 
-    private fun parseIsoMillis(iso: String): Long {
-        if (iso.isBlank()) return 0L
-        return try {
-            val clean = iso.replace("Z", "")
-            val parser = SimpleDateFormat(
-                if (clean.contains(".")) "yyyy-MM-dd'T'HH:mm:ss.SSS" else "yyyy-MM-dd'T'HH:mm:ss",
-                Locale.US
-            )
-            parser.timeZone = TimeZone.getTimeZone("UTC")
-            parser.parse(clean)?.time ?: 0L
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
     private fun JsonObject.str(key: String): String {
         val el: JsonElement? = get(key)
         return if (el == null || el.isJsonNull) "" else runCatching { el.asString }.getOrDefault("")
@@ -1750,5 +1730,22 @@ class WarehouseRepository(
     private fun JsonObject.bool(key: String, default: Boolean): Boolean {
         val el = get(key)
         return if (el == null || el.isJsonNull) default else runCatching { el.asBoolean }.getOrDefault(default)
+    }
+
+    companion object {
+        fun parseIsoMillis(iso: String): Long {
+            if (iso.isBlank()) return 0L
+            return try {
+                val clean = iso.replace("Z", "")
+                val parser = SimpleDateFormat(
+                    if (clean.contains(".")) "yyyy-MM-dd'T'HH:mm:ss.SSS" else "yyyy-MM-dd'T'HH:mm:ss",
+                    Locale.US
+                )
+                parser.timeZone = TimeZone.getTimeZone("UTC")
+                parser.parse(clean)?.time ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+        }
     }
 }

@@ -37,7 +37,16 @@ data class CloudSyncResponse(
     val addedArticles: Int,
     val updatedRecords: Int,
     val addedLogs: Int,
-    val payloadJson: String
+    val payloadJson: String,
+    val serverLastWipeAt: String = ""
+)
+
+data class CloudWipeResult(
+    val verified: Boolean,
+    val wiped: Boolean,
+    val lastWipeAt: String,
+    val serverHash: String,
+    val serverTime: String
 )
 
 /**
@@ -143,7 +152,31 @@ object CloudApiClient {
             addedArticles = stats?.int("addedArticles", 0) ?: 0,
             updatedRecords = stats?.int("updatedRecords", 0) ?: 0,
             addedLogs = stats?.int("addedLogs", 0) ?: 0,
-            payloadJson = payloadObj.toString()
+            payloadJson = payloadObj.toString(),
+            serverLastWipeAt = meta?.str("lastWipeAt").orEmpty()
+        )
+    }
+
+    suspend fun adminWipeDatabase(
+        rawServerUrl: String,
+        token: String,
+        password: String,
+        wipeServer: Boolean
+    ): CloudWipeResult = withContext(Dispatchers.IO) {
+        val base = validateAndNormalizeServerUrl(rawServerUrl)
+        val reqObj = com.google.gson.JsonObject().apply {
+            addProperty("password", password)
+            addProperty("verifyOnly", !wipeServer)
+        }
+        val (_, body) = request(base, "admin_wipe_database", "POST", token = token, jsonBody = reqObj.toString())
+        val root = JsonParser.parseString(body).asJsonObject
+        val meta = root.getAsJsonObject("syncMeta")
+        CloudWipeResult(
+            verified = root.bool("verified", true),
+            wiped = root.bool("wiped", wipeServer),
+            lastWipeAt = root.str("lastWipeAt").ifBlank { meta?.str("lastWipeAt").orEmpty() },
+            serverHash = meta?.str("hashHex").orEmpty(),
+            serverTime = meta?.str("serverTime").orEmpty()
         )
     }
 

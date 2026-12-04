@@ -169,6 +169,7 @@ fun NativeCameraPreview(
     isAutoScanEnabled: Boolean,
     isAnalysisActive: Boolean = true,
     showIdleReticle: Boolean = true,
+    pendingPairBarcode: String? = null,
     onScanEvent: (ScanEvent) -> Unit
 ) {
     val context = LocalContext.current
@@ -183,6 +184,8 @@ fun NativeCameraPreview(
     analysisActiveRef.value = isAnalysisActive
     val autoTriggerRef = remember { mutableStateOf(isAutoScanEnabled) }
     autoTriggerRef.value = isAutoScanEnabled
+    val pendingPairRef = remember { mutableStateOf(pendingPairBarcode) }
+    pendingPairRef.value = pendingPairBarcode
     val currentHudRef = remember { mutableStateOf(HudOverlayState()) }
     currentHudRef.value = hudState
 
@@ -202,6 +205,7 @@ fun NativeCameraPreview(
         CameraOcrAnalyzer(
             isAnalysisActive = { analysisActiveRef.value },
             isAutoTriggerEnabled = { autoTriggerRef.value },
+            getPendingPairBarcode = { pendingPairRef.value },
             onHudUpdated = { newState ->
                 currentHudRef.value = newState
                 hudState = newState
@@ -327,11 +331,25 @@ fun NativeCameraPreview(
 
             val orderedTargets = hudState.targets.sortedBy { if (it.isPrimary) 1 else 0 }
             if (orderedTargets.isNotEmpty()) {
+                val activePairCode = pendingPairRef.value
                 for (target in orderedTargets) {
                     val vb = projectTargetBox(target.rect, viewW, viewH, imgW, imgH)
-                    val borderColor = if (target.isPrimary) Color(0xFF10B981) else Color(0xFFF59E0B)
-                    val fillColor = if (target.isPrimary) Color(0x2810B981) else Color(0x22F59E0B)
-                    val pillBg = if (target.isPrimary) Color(0xFF34D399) else Color(0xFFFBBF24)
+                    val isPairOcrTarget = activePairCode != null && target.event is ScanEvent.BoxOcr
+                    val borderColor = when {
+                        isPairOcrTarget -> Color(0xFF38BDF8)
+                        target.isPrimary -> Color(0xFF10B981)
+                        else -> Color(0xFFF59E0B)
+                    }
+                    val fillColor = when {
+                        isPairOcrTarget -> Color(0x3038BDF8)
+                        target.isPrimary -> Color(0x2810B981)
+                        else -> Color(0x22F59E0B)
+                    }
+                    val pillBg = when {
+                        isPairOcrTarget -> Color(0xFF38BDF8)
+                        target.isPrimary -> Color(0xFF34D399)
+                        else -> Color(0xFFFBBF24)
+                    }
 
                     drawRoundRect(
                         color = fillColor,

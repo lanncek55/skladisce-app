@@ -127,6 +127,10 @@ class SyncPrefs internal constructor(
         get() = prefs.getString(KEY_LAST_CLOUD_SYNC_AT, "") ?: ""
         set(value) { prefs.edit().putString(KEY_LAST_CLOUD_SYNC_AT, value.trim()).apply() }
 
+    var lastKnownWipeAt: String
+        get() = prefs.getString(KEY_LAST_WIPE_AT, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_LAST_WIPE_AT, value.trim()).apply() }
+
     var lastServerHash: String
         get() = prefs.getString(KEY_LAST_SERVER_HASH, "") ?: ""
         set(value) { prefs.edit().putString(KEY_LAST_SERVER_HASH, value.trim()).apply() }
@@ -138,7 +142,10 @@ class SyncPrefs internal constructor(
     fun clearCloudSession(keepUrl: Boolean = true) {
         tokenStore.clearToken()
         prefs.edit().apply {
-            if (!keepUrl) remove(KEY_SERVER_URL)
+            if (!keepUrl) {
+                remove(KEY_SERVER_URL)
+                remove(KEY_LAST_WIPE_AT)
+            }
             remove(KEY_CLOUD_USER)
             remove(KEY_CLOUD_DISPLAY)
             remove(KEY_CLOUD_ROLE)
@@ -164,6 +171,7 @@ class SyncPrefs internal constructor(
         private const val KEY_PENDING_CLOUD_SYNC = "skladisce_cloud_pending"
         private const val KEY_PENDING_CLOUD_COUNT = "skladisce_cloud_pending_count"
         private const val KEY_LAST_CLOUD_SYNC_AT = "skladisce_cloud_last_sync_at"
+        private const val KEY_LAST_WIPE_AT = "skladisce_cloud_last_wipe_at"
         private const val KEY_LAST_SERVER_HASH = "skladisce_cloud_last_srv_hash"
         private const val KEY_CLOUD_AUTO_SYNC = "skladisce_cloud_auto_sync"
 

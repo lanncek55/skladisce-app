@@ -16,7 +16,7 @@ Options -Indexes
 </IfModule>
 
 # Blokiraj neposreden dostop do občutljivih datotek (konfiguracija, baze, logi)
-<FilesMatch "(?i)^(?:config(?:\.sample)?\.php|\.(?:ht|git|env).*|.*\.(?:sqlite|sqlite3|db|sql|log|bak|md))$">
+<FilesMatch "(?i)^(?:config(?:\.sample)?\.php|\.(?:ht|git|env|user\.ini).*|.*\.(?:sqlite|sqlite3|db|sql|log|bak|md|apk))$">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>

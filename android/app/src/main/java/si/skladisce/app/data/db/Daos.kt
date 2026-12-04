@@ -138,6 +138,9 @@ interface WarehouseDao {
     @Query("DELETE FROM mixed_boxes WHERE boxId = :boxId")
     suspend fun deleteMixedBox(boxId: String)
 
+    @Query("DELETE FROM mixed_boxes")
+    suspend fun clearMixedBoxes()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReplenishment(rep: ReplenishmentEntity): Long
 
@@ -147,11 +150,17 @@ interface WarehouseDao {
     @Query("DELETE FROM replenishment_list WHERE status = 'completed'")
     suspend fun clearCompletedReplenishments()
 
+    @Query("DELETE FROM replenishment_list")
+    suspend fun clearReplenishments()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReceivingSession(session: ReceivingSessionEntity)
 
     @Query("DELETE FROM receiving_sessions WHERE id = :id")
     suspend fun deleteReceivingSession(id: String)
+
+    @Query("DELETE FROM receiving_sessions")
+    suspend fun clearReceivingSessions()
 
     @Query("UPDATE receiving_sessions SET active = 0 WHERE active = 1")
     suspend fun deactivateAllReceivingSessions()
@@ -176,6 +185,9 @@ interface WarehouseDao {
 
     @Query("DELETE FROM article_barcodes WHERE sku = :sku")
     suspend fun deleteBarcodesForSku(sku: String)
+
+    @Query("DELETE FROM article_barcodes")
+    suspend fun clearBarcodes()
 
     @Transaction
     suspend fun runInTransaction(block: suspend () -> Unit) {
