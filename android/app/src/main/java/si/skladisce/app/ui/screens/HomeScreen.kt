@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AllInbox
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.FactCheck
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory
 import androidx.compose.material.icons.filled.LocalShipping
@@ -79,6 +80,7 @@ fun HomeScreen(viewModel: MainViewModel) {
     val activeReceiving by viewModel.activeReceivingSession.collectAsState()
     val auditEntries by viewModel.auditEntries.collectAsState()
     val auditShelves by viewModel.auditShelfSummaries.collectAsState()
+    val rackMapSnapshot by viewModel.rackMapSnapshot.collectAsState()
     val logs by viewModel.logs.collectAsState()
 
     var quickSearch by remember { mutableStateOf("") }
@@ -405,6 +407,55 @@ fun HomeScreen(viewModel: MainViewModel) {
                         accent = SkladisceColors.Primary,
                         modifier = Modifier.weight(1f),
                         onClick = { viewModel.openMixedBoxesModal(0) }
+                    )
+                }
+            }
+        }
+
+        // 4b. ZEMLJEVID REGALOV
+        item {
+            val totalShelvesMap = rackMapSnapshot.totalGridShelves.coerceAtLeast(1)
+            val occShelvesMap = rackMapSnapshot.occupiedGridShelves
+            val pctMap = if (rackMapSnapshot.totalGridShelves > 0) ((occShelvesMap * 100f) / totalShelvesMap).toInt() else 0
+            SkladisceCard(
+                borderColor = SkladisceColors.Primary.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { viewModel.selectTab(AppTab.RACK_MAP) }
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color(0x2238BDF8)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.GridView, null, tint = SkladisceColors.Primary, modifier = Modifier.size(19.dp))
+                            }
+                            Column {
+                                Text("Zemljevid regalov (A/0/0–Z/5/5)", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                                Text("Zasedeno $occShelvesMap / ${rackMapSnapshot.totalGridShelves} polic ($pctMap %)", color = SkladisceColors.TextMuted, fontSize = 11.5.sp)
+                            }
+                        }
+                        StatusPill("${rackMapSnapshot.totalMappedBoxes} šk.", SkladisceColors.Primary, Color(0x2238BDF8))
+                    }
+                    LinearProgressIndicator(
+                        progress = {
+                            if (rackMapSnapshot.totalGridShelves > 0) (occShelvesMap.toFloat() / totalShelvesMap.toFloat()).coerceIn(0f, 1f) else 0f
+                        },
+                        color = SkladisceColors.Primary,
+                        trackColor = SkladisceColors.BgCardElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
                     )
                 }
             }

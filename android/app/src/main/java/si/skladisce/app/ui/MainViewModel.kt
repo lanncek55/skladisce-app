@@ -48,6 +48,8 @@ import si.skladisce.app.data.model.MixedBoxWithItems
 import si.skladisce.app.data.model.MoveStep
 import si.skladisce.app.data.model.MoveWorkflowLogic
 import si.skladisce.app.data.model.MoveWorkflowState
+import si.skladisce.app.data.model.RackMapLogic
+import si.skladisce.app.data.model.RackMapSnapshot
 import si.skladisce.app.data.model.ReceivingSessionModel
 import si.skladisce.app.data.model.ScatteredItem
 import si.skladisce.app.data.model.ShelfAuditSummary
@@ -70,6 +72,7 @@ enum class AppTab(val label: String) {
     INVENTORY("Zaloga"),
     SCANNER("Kamera"),
     AUDIT("Inventura"),
+    RACK_MAP("Zemljevid"),
     REPLENISHMENT("Police"),
     HISTORY("Premiki"),
     SETTINGS("Nastavitve")
@@ -235,6 +238,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val scatteredItems: StateFlow<List<ScatteredItem>> = combine(allItems) { (list) ->
         WarehouseBusinessLogic.findScatteredItems(list)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _shelfQrLayout = MutableStateFlow(loadShelfQrLayout())
+    val shelfQrLayout: StateFlow<ShelfQrLayoutConfig> = _shelfQrLayout.asStateFlow()
+
+    val rackMapSnapshot: StateFlow<RackMapSnapshot> = combine(
+        allItems,
+        allBarcodes,
+        _shelfQrLayout
+    ) { items, barcodes, layout ->
+        RackMapLogic.buildSnapshot(items, barcodes, layout, searchQuery = "")
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        RackMapSnapshot(emptyList(), emptyList(), 0, 0, 0, 0, 0)
+    )
 
     val filteredInventory: StateFlow<List<InventoryItem>> = combine(
         combine(allItems, allBarcodes, ::Pair),
@@ -2418,6 +2436,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveShelfQrLayout(config: ShelfQrLayoutConfig) {
         val clean = ShelfQrLayoutHelper.sanitize(config)
         repo.prefs.shelfQrLayoutJson = ShelfQrLayoutHelper.toJson(clean)
+        _shelfQrLayout.value = clean
     }
     fun exportShelfQrLabels6x6Pdf(config: ShelfQrLayoutConfig, onlyLetter: Char? = null) {
         val clean = ShelfQrLayoutHelper.sanitize(config)

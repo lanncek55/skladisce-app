@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.FactCheck
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Inventory2
@@ -97,6 +98,7 @@ import si.skladisce.app.ui.screens.AuditScreen
 import si.skladisce.app.ui.screens.HistoryScreen
 import si.skladisce.app.ui.screens.HomeScreen
 import si.skladisce.app.ui.screens.InventoryScreen
+import si.skladisce.app.ui.screens.RackMapScreen
 import si.skladisce.app.ui.screens.ReplenishmentScreen
 import si.skladisce.app.ui.screens.ScannerScreen
 import si.skladisce.app.ui.screens.SettingsScreen
@@ -145,6 +147,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
     val quickScannerContinuous by viewModel.quickScannerContinuous.collectAsState()
     val pendingImportJson by viewModel.pendingBackupImportJson.collectAsState()
     val otaState by viewModel.otaState.collectAsState()
+    val rackMapSnapshot by viewModel.rackMapSnapshot.collectAsState()
 
     var showMoreSheet by remember { mutableStateOf(false) }
     var newReceivingName by remember { mutableStateOf("") }
@@ -152,7 +155,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
 
     val pendingRepCount = remember(replenishments) { replenishments.count { it.status != "completed" } }
     val hasActiveAudit = remember(auditEntries) { auditEntries.any { it.isCounted } }
-    val isSecondaryMoreTab = currentTab == AppTab.REPLENISHMENT || currentTab == AppTab.HISTORY || currentTab == AppTab.SETTINGS
+    val isSecondaryMoreTab = currentTab == AppTab.RACK_MAP || currentTab == AppTab.REPLENISHMENT || currentTab == AppTab.HISTORY || currentTab == AppTab.SETTINGS
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -205,6 +208,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
                                     AppTab.HOME -> "Skladišče"
                                     AppTab.INVENTORY -> "Zaloga"
                                     AppTab.AUDIT -> "Popis zalog"
+                                    AppTab.RACK_MAP -> "Zemljevid regalov"
                                     AppTab.REPLENISHMENT -> "Dopolnitev polic"
                                     AppTab.HISTORY -> "Zgodovina premikov"
                                     AppTab.SETTINGS -> "Nastavitve"
@@ -357,6 +361,7 @@ fun SkladisceApp(viewModel: MainViewModel) {
                 AppTab.INVENTORY -> InventoryScreen(viewModel)
                 AppTab.SCANNER -> ScannerScreen(viewModel)
                 AppTab.AUDIT -> AuditScreen(viewModel)
+                AppTab.RACK_MAP -> RackMapScreen(viewModel)
                 AppTab.REPLENISHMENT -> ReplenishmentScreen(viewModel)
                 AppTab.HISTORY -> HistoryScreen(viewModel)
                 AppTab.SETTINGS -> SettingsScreen(viewModel)
@@ -379,6 +384,17 @@ fun SkladisceApp(viewModel: MainViewModel) {
             ) {
                 Text("Dodatna orodja", color = SkladisceColors.TextMain, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
                 HorizontalDivider(color = SkladisceColors.Border)
+
+                MoreSheetItem(
+                    title = "Zemljevid regalov",
+                    subtitle = "Zasedenost polic A/0/0–Z/5/5 (${rackMapSnapshot.occupiedGridShelves}/${rackMapSnapshot.totalGridShelves})",
+                    icon = Icons.Default.GridView,
+                    badge = if (rackMapSnapshot.totalGridShelves > 0) "${rackMapSnapshot.occupiedGridShelves}/${rackMapSnapshot.totalGridShelves}" else null,
+                    accent = SkladisceColors.Primary
+                ) {
+                    showMoreSheet = false
+                    viewModel.selectTab(AppTab.RACK_MAP)
+                }
 
                 MoreSheetItem(
                     title = "Dopolnitev polic",

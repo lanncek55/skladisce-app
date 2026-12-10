@@ -4,6 +4,12 @@
     const THEME_KEY = 'skladisce_theme_v1';
     const AUDIT_DRAFT_KEY = 'skladisce_audit_draft_v1';
     const SHELF_QR_LAYOUT_KEY = 'skladisce_shelf_qr_layout_v1';
+    const VALID_TABS = ['pregled', 'izdaja', 'inventura', 'zaloga', 'zemljevid', 'police', 'premiki', 'uporabniki'];
+
+    function getTabFromHash() {
+        const raw = String(window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
+        return VALID_TABS.includes(raw) ? raw : 'pregled';
+    }
 
     function loadShelfQrLayout() {
         const helper = window.SkladisceShelfQrPdf;
@@ -89,6 +95,13 @@
         invQuery: '',
         invWhFilter: 'all',
         invChipFilter: 'all', // all | low | incomplete
+        invSortKey: 'name', // sku | name | completeSets | primaryShelf | lastUpdated
+        invSortDir: 'asc',
+
+        // Zemljevid regalov
+        mapRowLetter: '', // '' auto-pick | ALL | OTHER | A..Z
+        mapFilter: 'all', // all | occupied | empty | attention
+        mapQuery: '',
 
         // Premiki
         logsQuery: '',
@@ -105,6 +118,7 @@
     const toastHost = document.getElementById('toastHost');
     const modalHost = document.getElementById('modalHost');
     let pollTimer = null;
+    let activeAuditScanHandler = null;
 
     function esc(v) {
         return String(v ?? '')
@@ -566,6 +580,7 @@
     async function loadDashboard() {
         state.dashboard = await api('dashboard');
         if (state.dashboard.syncMeta) state.syncMeta = state.dashboard.syncMeta;
+        updateTabBadges();
     }
 
     async function loadLogs() {
@@ -584,6 +599,7 @@
         const [rep, mb] = await Promise.all([api('replenishments'), api('mixed_boxes')]);
         state.replenishments = rep.items || [];
         state.mixedBoxes = mb.items || [];
+        updateTabBadges();
     }
 
     async function loadBarcodes() {
@@ -612,6 +628,7 @@
             await loadAppRelease();
             if (state.user?.role === 'admin') await loadAdminUsers();
         }
+        updateTabBadges();
     }
 
     function startBackgroundPolling() {
@@ -668,6 +685,7 @@
                     state.user = me.user;
                     state.csrfToken = me.csrfToken || '';
                     state.syncMeta = me.syncMeta || null;
+                    state.activeTab = getTabFromHash();
                     await Promise.all([loadInventory(), loadDashboard()]);
                     startBackgroundPolling();
                 } catch {
@@ -682,17 +700,44 @@
         }
     }
 
+    function updateTabBadges() {
+        const cartQty = (state.dispatchCart || []).reduce((s, c) => s + (Number(c.qty) || 0), 0);
+        const auditCount = Object.values(state.auditMap || {}).filter((r) => r.isCounted).length;
+        const repPending = (state.replenishments && state.replenishments.length > 0)
+            ? state.replenishments.filter((r) => r.status !== 'completed').length
+            : Number(state.dashboard?.kpis?.pendingReplenishCount || 0);
+
+        const applyBadge = (tabId, count, warn = false) => {
+            const el = document.getElementById(`tabBadge_${tabId}`);
+            if (!el) return;
+            if (count > 0) {
+                el.hidden = false;
+                el.textContent = String(count);
+                el.className = `tab-badge${warn ? ' warn' : ''}`;
+            } else {
+                el.hidden = true;
+                el.textContent = '';
+            }
+        };
+
+        applyBadge('izdaja', cartQty, false);
+        applyBadge('inventura', auditCount, false);
+        applyBadge('police', repPending, repPending > 0);
+    }
+
     function updateTopBarMeta() {
         const el = document.getElementById('syncMetaPill');
-        if (!el) return;
-        const meta = state.syncMeta;
-        if (state.syncDirtyNotice) {
-            el.className = 'pill warn';
-            el.textContent = `Nova verzija v${meta?.dbVersion || '?'} – osveži`;
-            return;
+        if (el) {
+            const meta = state.syncMeta;
+            if (state.syncDirtyNotice) {
+                el.className = 'pill warn';
+                el.textContent = `Nova verzija v${meta?.dbVersion || '?'} – osveži`;
+            } else {
+                el.className = 'pill ok';
+                el.innerHTML = `<span class="live-dot"></span> ${meta ? `Strežnik v${esc(meta.dbVersion)} · ${esc(meta.hashHex)}` : 'Povezan'}`;
+            }
         }
-        el.className = 'pill ok';
-        el.innerHTML = `<span class="live-dot"></span> ${meta ? `Strežnik v${esc(meta.dbVersion)} · ${esc(meta.hashHex)}` : 'Povezan'}`;
+        updateTabBadges();
     }
 
     // --- SETUP & LOGIN ---
@@ -795,6 +840,7 @@
                 state.user = res.user;
                 state.csrfToken = res.csrfToken || '';
                 state.syncMeta = res.syncMeta || null;
+                state.activeTab = getTabFromHash();
                 await Promise.all([loadInventory(), loadDashboard()]);
                 startBackgroundPolling();
                 showToast(`Dobrodošel, ${state.user.displayName}!`);
@@ -867,6 +913,7 @@
                     <button type="button" class="btn btn-primary" data-jump="izdaja">📦 Nova izdaja blaga</button>
                     <button type="button" class="btn" id="btnDashScanLookup">📷 Skeniraj črtno kodo</button>
                     <button type="button" class="btn" id="btnDashScanReceipt">🧾 Skeniraj račun</button>
+                    <button type="button" class="btn" data-jump="zemljevid">🗺️ Zemljevid regalov</button>
                     <button type="button" class="btn" data-jump="inventura">📋 Nadaljuj inventuro</button>
                     <button type="button" class="btn" id="btnDashNewArt">+ Nov artikel</button>
                     <button type="button" class="btn" id="btnDashBarcodes">🔗 Poveži črtne kode</button>
@@ -1168,6 +1215,7 @@
         }
         const clearBtn = document.getElementById('btnClearCart');
         if (clearBtn) clearBtn.style.display = state.dispatchCart.length > 0 ? 'inline-flex' : 'none';
+        updateTabBadges();
 
         if (state.dispatchCart.length === 0) {
             wrap.innerHTML = `<p class="muted">Košarica za izdajo je prazna. Dodaj izdelke z leve strani ali poskeniraj črtno kodo.</p>`;
@@ -1864,6 +1912,22 @@
             }
             return false;
         }
+
+        activeAuditScanHandler = (code) => {
+            const shelfQr = extractShelfQrCode(code);
+            if (shelfQr) {
+                state.auditShelfFilter = shelfQr;
+                saveAuditDraft();
+                showToast(`Regal inventure: ${shelfQr}`);
+                renderTabContent();
+                return true;
+            }
+            if (applyAuditScanHit(code)) {
+                return true;
+            }
+            showToast(`Koda "${code}" ni bila najdena v inventuri.`, 'err');
+            return false;
+        };
 
         document.getElementById('auditWhSelect')?.addEventListener('change', (e) => {
             state.auditWhFilter = e.target.value;
@@ -2613,6 +2677,7 @@
     // --- TAB 4: ZALOGA ---
     function getFilteredInventory() {
         const q = state.invQuery.trim().toLowerCase();
+        const dir = state.invSortDir === 'desc' ? -1 : 1;
         return state.items.filter((it) => {
             if (state.invChipFilter === 'low' && !it.isLowStock) return false;
             if (state.invChipFilter === 'incomplete' && !it.hasIncomplete) return false;
@@ -2621,6 +2686,21 @@
                 if (!hasInWh) return false;
             }
             return itemMatchesQuery(it, q);
+        }).sort((a, b) => {
+            let cmp = 0;
+            if (state.invSortKey === 'sku') {
+                cmp = a.sku.localeCompare(b.sku);
+            } else if (state.invSortKey === 'completeSets') {
+                cmp = (Number(a.completeSets) || 0) - (Number(b.completeSets) || 0);
+            } else if (state.invSortKey === 'primaryShelf') {
+                cmp = (a.primaryShelf || '').localeCompare(b.primaryShelf || '', 'sl');
+            } else if (state.invSortKey === 'lastUpdated') {
+                cmp = (a.lastUpdated || '').localeCompare(b.lastUpdated || '');
+            } else {
+                cmp = (a.name || '').localeCompare(b.name || '', 'sl');
+            }
+            if (cmp === 0) cmp = a.sku.localeCompare(b.sku);
+            return cmp * dir;
         });
     }
 
@@ -2629,7 +2709,7 @@
         if (!tbody) return;
         const filtered = getFilteredInventory();
         if (filtered.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="6" class="muted">Ni artiklov za ta filter.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="7" class="muted">Ni artiklov za ta filter.</td></tr>`;
             return;
         }
         tbody.innerHTML = filtered.map((it) => {
@@ -2639,6 +2719,38 @@
             }).join(' · ');
             const bcBadges = (it.barcodes || []).slice(0, 2).map((b) => `<span class="barcode-pill">${esc(b.barcode)}</span>`).join(' ');
             const bcMore = (it.barcodes || []).length > 2 ? `<span class="muted">+${it.barcodes.length - 2}</span>` : '';
+
+            let boxChipsHtml = '';
+            if (it.boxTotal > 1 && (it.breakdown || []).length > 0) {
+                const maxBox = Math.max(...it.breakdown.map((x) => Number(x.count) || 0));
+                boxChipsHtml = `<div class="box-chip-strip">
+                    ${it.breakdown.map((b) => {
+                        const c = Number(b.count) || 0;
+                        const cls = c <= 0 ? 'zero' : (it.hasIncomplete && c < maxBox ? 'short' : '');
+                        return `<span class="box-chip ${cls}">Šk.${b.boxNum}: ${c}</span>`;
+                    }).join('')}
+                </div>`;
+            }
+
+            let quickAdjHtml = '';
+            if (it.boxTotal <= 1) {
+                const boxLocs = it.breakdown?.[0]?.locations || [];
+                const mainLoc = boxLocs.find((l) => l.count > 0) || boxLocs[0] || null;
+                const fallbackShelf = (it.primaryShelf && it.primaryShelf !== 'Brez lokacije') ? it.primaryShelf : 'A/0/0';
+                const targetShelf = (mainLoc?.name && mainLoc.name !== 'Brez lokacije') ? mainLoc.name : fallbackShelf;
+                const targetWh = mainLoc?.warehouse || it.primaryWarehouse || 'zgornje';
+                const sid = mainLoc?.stockId || '';
+                const canDec = (mainLoc ? Number(mainLoc.count) : Number(it.completeSets)) > 0;
+                quickAdjHtml = `
+                    <div class="row-gap" style="flex-wrap:nowrap;gap:4px;">
+                        <button type="button" class="btn btn-sm btn-danger" ${canDec ? '' : 'disabled'} data-inv-adj="${esc(it.sku)}" data-sid="${esc(sid)}" data-shelf="${esc(targetShelf)}" data-wh="${esc(targetWh)}" data-delta="-1" title="-1 na ${esc(targetShelf)}">−1</button>
+                        <button type="button" class="btn btn-sm btn-success" data-inv-adj="${esc(it.sku)}" data-sid="${esc(sid)}" data-shelf="${esc(targetShelf)}" data-wh="${esc(targetWh)}" data-delta="1" title="+1 na ${esc(targetShelf)}">+1</button>
+                    </div>
+                `;
+            } else {
+                quickAdjHtml = `<button type="button" class="btn btn-sm" data-open-art="${esc(it.sku)}">± Škatle</button>`;
+            }
+
             return `
                 <tr>
                     <td>
@@ -2648,6 +2760,7 @@
                     <td>
                         <strong>${esc(it.name)}</strong>
                         <div class="muted">${esc(it.category)} · ${it.boxTotal} šk.</div>
+                        ${boxChipsHtml}
                     </td>
                     <td>
                         <span class="pill ${it.completeSets > 0 ? 'ok' : 'danger'}">${it.completeSets}</span>
@@ -2656,6 +2769,7 @@
                     </td>
                     <td><strong>${esc(it.primaryShelf || '—')}</strong></td>
                     <td class="muted">${esc(locSummary || '—')}</td>
+                    <td>${quickAdjHtml}</td>
                     <td>
                         <button type="button" class="btn btn-sm" data-open-art="${esc(it.sku)}">Podrobnosti</button>
                     </td>
@@ -2680,6 +2794,9 @@
     function renderZalogaTab(container) {
         const lowCount = state.items.filter((i) => i.isLowStock).length;
         const incCount = state.items.filter((i) => i.hasIncomplete).length;
+        const sortInd = (key) => state.invSortKey === key
+            ? `<span class="th-sort-ind">${state.invSortDir === 'desc' ? '▼' : '▲'}</span>`
+            : '';
 
         container.innerHTML = `
             <div class="card">
@@ -2693,7 +2810,7 @@
                     </div>
                 </div>
                 <div class="field">
-                    <input id="invSearchInput" type="text" value="${esc(state.invQuery)}" placeholder="Išči šifro (SKU), naziv, regal ali črtno kodo...">
+                    <input id="invSearchInput" type="text" value="${esc(state.invQuery)}" placeholder="Išči šifro (SKU), naziv, regal ali črtno kodo (+ Enter za odprtje)...">
                 </div>
                 <div class="chips" id="invChipsHost">
                     <button type="button" class="chip ${state.invChipFilter === 'all' && state.invWhFilter === 'all' ? 'active' : ''}" data-inv-chip="all" data-inv-wh="all">Vse lokacije</button>
@@ -2704,7 +2821,15 @@
                 <div class="table-wrap">
                     <table>
                         <thead>
-                            <tr><th>SKU / Kode</th><th>Artikel</th><th>Kompleti</th><th>Glavni regal</th><th>Lokacije</th><th></th></tr>
+                            <tr>
+                                <th class="th-sort" data-inv-sort="sku">SKU / Kode${sortInd('sku')}</th>
+                                <th class="th-sort" data-inv-sort="name">Artikel${sortInd('name')}</th>
+                                <th class="th-sort" data-inv-sort="completeSets">Kompleti${sortInd('completeSets')}</th>
+                                <th class="th-sort" data-inv-sort="primaryShelf">Glavni regal${sortInd('primaryShelf')}</th>
+                                <th>Lokacije</th>
+                                <th>Hitri ±1</th>
+                                <th class="th-sort" data-inv-sort="lastUpdated">Posod.${sortInd('lastUpdated')}</th>
+                            </tr>
                         </thead>
                         <tbody id="invTableBody"></tbody>
                     </table>
@@ -2718,6 +2843,30 @@
         invInp?.addEventListener('input', () => {
             state.invQuery = invInp.value;
             renderInventoryRowsOnly();
+        });
+        invInp?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                const term = invInp.value.trim();
+                if (!term) return;
+                const hit = findItemByCodeOrQuery(term);
+                if (hit) {
+                    e.preventDefault();
+                    openArticleDetailModal(hit.item.sku);
+                }
+            }
+        });
+
+        container.querySelectorAll('th[data-inv-sort]').forEach((th) => {
+            th.addEventListener('click', () => {
+                const key = th.dataset.invSort;
+                if (state.invSortKey === key) {
+                    state.invSortDir = state.invSortDir === 'asc' ? 'desc' : 'asc';
+                } else {
+                    state.invSortKey = key;
+                    state.invSortDir = key === 'lastUpdated' ? 'desc' : 'asc';
+                }
+                renderTabContent();
+            });
         });
 
         document.getElementById('btnInvAddNew')?.addEventListener('click', () => openArticleEditModal(null));
@@ -2761,7 +2910,34 @@
             renderTabContent();
         });
 
-        document.getElementById('invTableBody')?.addEventListener('click', (e) => {
+        document.getElementById('invTableBody')?.addEventListener('click', async (e) => {
+            const adjBtn = e.target.closest('button[data-inv-adj]');
+            if (adjBtn) {
+                const delta = Number(adjBtn.dataset.delta);
+                const sid = adjBtn.dataset.sid;
+                adjBtn.disabled = true;
+                try {
+                    const body = sid
+                        ? { stockId: sid, delta, note: 'Hitra spletna sprememba (±1)' }
+                        : {
+                            sku: adjBtn.dataset.invAdj,
+                            boxNum: 1,
+                            shelf: adjBtn.dataset.shelf || 'A/0/0',
+                            warehouse: adjBtn.dataset.wh || 'zgornje',
+                            delta,
+                            note: 'Hitra spletna sprememba (±1)',
+                        };
+                    await api('stock_adjust', { method: 'POST', body });
+                    await refreshActiveData();
+                    updateTopBarMeta();
+                    showToast(`${adjBtn.dataset.invAdj}: ${delta > 0 ? '+1' : '-1'} kos`);
+                    renderTabContent();
+                } catch (err) {
+                    adjBtn.disabled = false;
+                    showToast(err.message, 'err');
+                }
+                return;
+            }
             const btn = e.target.closest('button[data-open-art]');
             if (btn) openArticleDetailModal(btn.dataset.openArt);
         });
@@ -3900,18 +4076,660 @@
         });
     }
 
+    // --- PAKET C: VIZUALNI ZEMLJEVID REGALOV (A/0/0-Z/5/5) ---
+    function parseGridShelfCode(raw) {
+        if (window.SkladisceShelfQrPdf) {
+            const parsed = window.SkladisceShelfQrPdf.parseShelfCode(raw);
+            if (parsed) return parsed;
+        }
+        const cleaned = String(raw || '')
+            .trim()
+            .replace(/^(?:REGAL|LOC|SHELF|SKLADISCE:LOC):/i, '')
+            .trim()
+            .toUpperCase();
+        const m = /^([A-Z])\/([0-5])\/([0-5])$/.exec(cleaned);
+        if (!m) return null;
+        const letter = m[1];
+        const rack = Number(m[2]);
+        const shelf = Number(m[3]);
+        return { letter, rack, shelf, rackKey: `${letter}/${rack}`, code: cleaned };
+    }
+
+    function buildWebRackMapModel(searchQuery = '') {
+        const helper = window.SkladisceShelfQrPdf;
+        const layout = helper ? helper.sanitizeLayout(state.shelfQrLayout) : (state.shelfQrLayout || { racks: {} });
+        const q = String(searchQuery || '').trim().toLowerCase();
+
+        const gridStock = {};
+        const maxObservedByRack = {};
+        const otherStock = {};
+
+        for (const it of state.items) {
+            for (const b of it.breakdown || []) {
+                for (const loc of b.locations || []) {
+                    if (loc.boxId || !loc.count || loc.count <= 0) continue;
+                    const entry = {
+                        stockId: loc.stockId || `${it.sku}_b${b.boxNum}_${loc.name}`,
+                        sku: it.sku,
+                        name: it.name,
+                        boxNum: b.boxNum,
+                        boxTotal: it.boxTotal || 1,
+                        count: Number(loc.count) || 0,
+                        warehouse: loc.warehouse || it.primaryWarehouse || 'zgornje',
+                        isLowStock: !!it.isLowStock,
+                        hasIncomplete: !!it.hasIncomplete,
+                        barcodes: it.barcodes || [],
+                    };
+                    const parsed = parseGridShelfCode(loc.name);
+                    if (parsed) {
+                        if (!gridStock[parsed.code]) gridStock[parsed.code] = [];
+                        gridStock[parsed.code].push(entry);
+                        maxObservedByRack[parsed.rackKey] = Math.max(maxObservedByRack[parsed.rackKey] || 0, parsed.shelf + 1);
+                    } else {
+                        const otherName = String(loc.name || '').trim() || 'Brez lokacije';
+                        if (!otherStock[otherName]) otherStock[otherName] = [];
+                        otherStock[otherName].push(entry);
+                    }
+                }
+            }
+        }
+
+        function cellMatches(code, entries) {
+            if (!q) return false;
+            if (code.toLowerCase().includes(q)) return true;
+            return entries.some((e) =>
+                e.sku.toLowerCase().includes(q) ||
+                e.name.toLowerCase().includes(q) ||
+                e.barcodes.some((bc) => String(bc.barcode).toLowerCase().includes(q))
+            );
+        }
+
+        function cellStatus(entries, totalBoxes) {
+            if (totalBoxes <= 0) return 'empty';
+            return entries.some((e) => e.isLowStock || e.hasIncomplete) ? 'attention' : 'ok';
+        }
+
+        const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+        const allRackKeys = new Set([
+            ...Object.keys(layout.racks || {}),
+            ...Object.keys(maxObservedByRack),
+        ]);
+
+        const rows = [];
+        const allCellsByCode = {};
+        let totalGridShelves = 0;
+        let occupiedGridShelves = 0;
+        let totalMappedBoxes = 0;
+        let attentionShelvesCount = 0;
+        let matchedShelvesCount = 0;
+
+        for (const letter of letters) {
+            const racks = [];
+            for (let rack = 0; rack <= 5; rack++) {
+                const rackKey = `${letter}/${rack}`;
+                if (!allRackKeys.has(rackKey)) continue;
+                const count = Math.min(6, Math.max(Number(layout.racks?.[rackKey]) || 0, maxObservedByRack[rackKey] || 0));
+                if (count <= 0) continue;
+
+                const shelvesTopDown = [];
+                let rackOccupied = 0;
+                let rackBoxes = 0;
+
+                for (let shelf = count - 1; shelf >= 0; shelf--) {
+                    const code = `${letter}/${rack}/${shelf}`;
+                    const entries = (gridStock[code] || []).slice().sort((a, b) =>
+                        a.name.localeCompare(b.name, 'sl') || a.sku.localeCompare(b.sku) || a.boxNum - b.boxNum
+                    );
+                    const totalBoxes = entries.reduce((s, e) => s + e.count, 0);
+                    const status = cellStatus(entries, totalBoxes);
+                    const matches = cellMatches(code, entries);
+
+                    totalGridShelves++;
+                    if (totalBoxes > 0) {
+                        occupiedGridShelves++;
+                        rackOccupied++;
+                    }
+                    totalMappedBoxes += totalBoxes;
+                    rackBoxes += totalBoxes;
+                    if (status === 'attention') attentionShelvesCount++;
+                    if (matches) matchedShelvesCount++;
+
+                    const cell = { code, letter, rack, shelf, entries, totalBoxes, status, matches };
+                    shelvesTopDown.push(cell);
+                    allCellsByCode[code] = cell;
+                }
+
+                racks.push({ letter, rack, rackKey, shelvesTopDown, occupiedCount: rackOccupied, totalBoxes: rackBoxes });
+            }
+
+            if (racks.length > 0) {
+                const flat = racks.flatMap((r) => r.shelvesTopDown);
+                rows.push({
+                    letter,
+                    racks,
+                    totalShelves: flat.length,
+                    occupiedShelves: flat.filter((c) => c.totalBoxes > 0).length,
+                    totalBoxes: flat.reduce((s, c) => s + c.totalBoxes, 0),
+                    attentionCount: flat.filter((c) => c.status === 'attention').length,
+                    matchedCount: flat.filter((c) => c.matches).length,
+                });
+            }
+        }
+
+        const otherLocations = Object.keys(otherStock)
+            .sort((a, b) => a.localeCompare(b, 'sl'))
+            .map((name) => {
+                const entries = otherStock[name].slice().sort((a, b) =>
+                    a.name.localeCompare(b.name, 'sl') || a.sku.localeCompare(b.sku) || a.boxNum - b.boxNum
+                );
+                const totalBoxes = entries.reduce((s, e) => s + e.count, 0);
+                const status = cellStatus(entries, totalBoxes);
+                const matches = cellMatches(name, entries);
+                if (matches) matchedShelvesCount++;
+                totalMappedBoxes += totalBoxes;
+                const cell = { code: name, letter: null, rack: null, shelf: null, entries, totalBoxes, status, matches };
+                allCellsByCode[name] = cell;
+                return cell;
+            });
+
+        return {
+            rows,
+            otherLocations,
+            allCellsByCode,
+            totalGridShelves,
+            occupiedGridShelves,
+            totalMappedBoxes,
+            attentionShelvesCount,
+            matchedShelvesCount,
+        };
+    }
+
+    function openShelfDetailModal(shelfCode) {
+        const model = buildWebRackMapModel('');
+        const parsed = parseGridShelfCode(shelfCode);
+        const lookupCode = parsed ? parsed.code : String(shelfCode || '').trim();
+        const cell = model.allCellsByCode[lookupCode] || {
+            code: lookupCode,
+            entries: [],
+            totalBoxes: 0,
+            status: 'empty',
+        };
+        const firstWh = state.warehouses[0]?.id || 'spodnje';
+
+        openModal({
+            title: `Polica ${cell.code}`,
+            subtitle: cell.totalBoxes > 0
+                ? `${cell.entries.length} pozicij · Skupaj ${cell.totalBoxes} škatel`
+                : 'Polica je trenutno prazna',
+            bodyHtml: `
+                ${cell.entries.length === 0
+                    ? `<p class="muted" style="margin-top:0;">Na tej polici trenutno ni knjižene zaloge.</p>`
+                    : `
+                        <div class="table-wrap" style="margin-bottom:12px;">
+                            <table>
+                                <thead><tr><th>Artikel</th><th>Škatla</th><th>Količina</th><th></th></tr></thead>
+                                <tbody id="shelfModalTbody">
+                                    ${cell.entries.map((e) => `
+                                        <tr>
+                                            <td>
+                                                <div class="sku-code">${esc(e.sku)}</div>
+                                                <div><strong>${esc(e.name)}</strong></div>
+                                                ${(e.isLowStock || e.hasIncomplete) ? '<span class="pill warn">Nizka / nepopoln</span>' : ''}
+                                            </td>
+                                            <td>${e.boxNum}/${e.boxTotal}</td>
+                                            <td><strong>${e.count}</strong></td>
+                                            <td>
+                                                <div class="row-gap" style="flex-wrap:nowrap;gap:4px;">
+                                                    <button type="button" class="btn btn-sm btn-danger" data-sm-adj="-1" data-sid="${esc(e.stockId)}">−1</button>
+                                                    <button type="button" class="btn btn-sm btn-success" data-sm-adj="1" data-sid="${esc(e.stockId)}">+1</button>
+                                                    <button type="button" class="btn btn-sm" data-sm-open="${esc(e.sku)}">Odpri</button>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    `}
+                <form id="shelfAddStockForm" class="card" style="padding:12px;margin-bottom:0;">
+                    <h4 style="margin:0 0 8px;">+ Dodaj zalogo neposredno na ${esc(cell.code)}</h4>
+                    <div class="row-gap">
+                        <select id="smAddSku" style="flex:1;min-width:190px;" ${state.items.length === 0 ? 'disabled' : ''}>
+                            ${state.items.map((it) => `<option value="${esc(it.sku)}">${esc(it.sku)} — ${esc(it.name)}</option>`).join('')}
+                        </select>
+                        <input id="smAddBox" type="number" min="1" value="1" style="max-width:74px;" title="Škatla">
+                        <input id="smAddQty" type="number" min="1" value="1" style="max-width:74px;" title="Količina">
+                        <button type="submit" class="btn btn-primary btn-sm" ${state.items.length === 0 ? 'disabled' : ''}>Dodaj</button>
+                    </div>
+                </form>
+            `,
+            footHtml: `
+                <button type="button" class="btn" id="btnShelfOpenInv">🔍 Odpri v Zalogi</button>
+                <button type="button" class="btn btn-success" id="btnShelfStartAudit">📋 Inventura te police</button>
+            `,
+            onMount: () => {
+                document.getElementById('shelfModalTbody')?.addEventListener('click', async (ev) => {
+                    const adj = ev.target.closest('button[data-sm-adj]');
+                    if (adj) {
+                        adj.disabled = true;
+                        try {
+                            await api('stock_adjust', {
+                                method: 'POST',
+                                body: { stockId: adj.dataset.sid, delta: Number(adj.dataset.smAdj), note: `Polica ${cell.code}` },
+                            });
+                            await refreshActiveData();
+                            updateTopBarMeta();
+                            renderTabContent();
+                            openShelfDetailModal(cell.code);
+                        } catch (err) {
+                            adj.disabled = false;
+                            showToast(err.message, 'err');
+                        }
+                        return;
+                    }
+                    const openBtn = ev.target.closest('button[data-sm-open]');
+                    if (openBtn) {
+                        openArticleDetailModal(openBtn.dataset.smOpen);
+                    }
+                });
+
+                document.getElementById('shelfAddStockForm')?.addEventListener('submit', async (ev) => {
+                    ev.preventDefault();
+                    const sku = document.getElementById('smAddSku')?.value;
+                    if (!sku) return;
+                    const art = state.items.find((i) => i.sku === sku);
+                    try {
+                        await api('stock_adjust', {
+                            method: 'POST',
+                            body: {
+                                sku,
+                                boxNum: Math.max(1, parseInt(document.getElementById('smAddBox').value, 10) || 1),
+                                shelf: cell.code,
+                                warehouse: art?.primaryWarehouse || firstWh,
+                                delta: Math.max(1, parseInt(document.getElementById('smAddQty').value, 10) || 1),
+                                note: `Dodano na polico ${cell.code} (zemljevid)`,
+                            },
+                        });
+                        await refreshActiveData();
+                        updateTopBarMeta();
+                        showToast(`Zaloga dodana na ${cell.code}.`);
+                        renderTabContent();
+                        openShelfDetailModal(cell.code);
+                    } catch (err) {
+                        showToast(err.message, 'err');
+                    }
+                });
+
+                document.getElementById('btnShelfOpenInv')?.addEventListener('click', () => {
+                    state.invQuery = cell.code;
+                    state.invChipFilter = 'all';
+                    state.invWhFilter = 'all';
+                    closeModal();
+                    switchTab('zaloga');
+                });
+
+                document.getElementById('btnShelfStartAudit')?.addEventListener('click', () => {
+                    state.auditShelfFilter = cell.code;
+                    saveAuditDraft();
+                    closeModal();
+                    switchTab('inventura');
+                });
+            },
+        });
+    }
+
+    function renderZemljevidTab(container) {
+        const model = buildWebRackMapModel(state.mapQuery);
+        const validKeys = [
+            ...model.rows.map((r) => r.letter),
+            ...(model.otherLocations.length > 0 ? ['OTHER'] : []),
+            'ALL',
+        ];
+        if (!state.mapRowLetter || !validKeys.includes(state.mapRowLetter)) {
+            state.mapRowLetter = model.rows.find((r) => r.occupiedShelves > 0)?.letter
+                || model.rows[0]?.letter
+                || (model.otherLocations.length > 0 ? 'OTHER' : 'ALL');
+        }
+
+        const occPct = model.totalGridShelves > 0
+            ? Math.round((model.occupiedGridShelves / model.totalGridShelves) * 100)
+            : 0;
+        const hasSearch = state.mapQuery.trim().length > 0;
+
+        function cellPassesFilter(cell) {
+            if (state.mapFilter === 'occupied') return cell.totalBoxes > 0;
+            if (state.mapFilter === 'empty') return cell.totalBoxes === 0;
+            if (state.mapFilter === 'attention') return cell.status === 'attention';
+            return true;
+        }
+
+        const rowsToShow = state.mapRowLetter === 'ALL'
+            ? model.rows
+            : model.rows.filter((r) => r.letter === state.mapRowLetter);
+
+        const renderCellBtn = (cell) => {
+            if (!cellPassesFilter(cell)) {
+                return `<div class="map-shelf-cell dimmed"><div class="map-shelf-top"><span>${esc(cell.code)}</span><span>·</span></div></div>`;
+            }
+            const statusCls = cell.status === 'attention' ? 'attention' : (cell.totalBoxes > 0 ? 'occupied' : 'empty');
+            const matchCls = cell.matches ? 'matched' : '';
+            const dimCls = (hasSearch && !cell.matches) ? 'dimmed' : '';
+            const preview = cell.entries.length > 0
+                ? `${cell.entries[0].name}${cell.entries.length > 1 ? ` (+${cell.entries.length - 1})` : ''}`
+                : 'Prazno';
+            return `
+                <button type="button" class="map-shelf-cell ${statusCls} ${matchCls} ${dimCls}" data-map-shelf="${esc(cell.code)}">
+                    <div class="map-shelf-top">
+                        <span>${esc(cell.code)}</span>
+                        <span>${cell.totalBoxes > 0 ? `${cell.totalBoxes} šk.` : '—'}</span>
+                    </div>
+                    <div class="map-shelf-preview">${esc(preview)}</div>
+                </button>
+            `;
+        };
+
+        container.innerHTML = `
+            <div class="card">
+                <div class="card-head">
+                    <div>
+                        <h2 class="card-title">Vizualni zemljevid regalov (A/0/0–Z/5/5)</h2>
+                        <div class="muted">
+                            Zasedeno ${model.occupiedGridShelves} / ${model.totalGridShelves} polic (${occPct}%) · Skupaj ${model.totalMappedBoxes} škatel
+                            ${model.attentionShelvesCount > 0 ? ` · Opozorila: ${model.attentionShelvesCount}` : ''}
+                            ${hasSearch ? ` · Zadetki: ${model.matchedShelvesCount}` : ''}
+                        </div>
+                    </div>
+                    <div class="row-gap">
+                        <button type="button" class="btn btn-sm" id="btnMapLayoutSetup">⚙️ Postavitev regalov & QR</button>
+                    </div>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width:${occPct}%"></div></div>
+                <div class="row-gap" style="margin-bottom:12px;">
+                    <input id="mapSearchInput" type="text" value="${esc(state.mapQuery)}" placeholder="Osvetli artikel, SKU, črtno kodo ali polico na zemljevidu..." style="flex:1;min-width:220px;">
+                </div>
+                <div class="chips" id="mapFilterChips">
+                    <button type="button" class="chip ${state.mapFilter === 'all' ? 'active' : ''}" data-mf="all">Vse police</button>
+                    <button type="button" class="chip ${state.mapFilter === 'occupied' ? 'active' : ''}" data-mf="occupied">Zasedene (${model.occupiedGridShelves})</button>
+                    <button type="button" class="chip ${state.mapFilter === 'empty' ? 'active' : ''}" data-mf="empty">Prazne (${Math.max(0, model.totalGridShelves - model.occupiedGridShelves)})</button>
+                    <button type="button" class="chip ${state.mapFilter === 'attention' ? 'active' : ''}" data-mf="attention">Opozorila (${model.attentionShelvesCount})</button>
+                </div>
+                <div class="map-row-bar" id="mapRowBar">
+                    ${model.rows.map((r) => `
+                        <button type="button" class="map-row-chip ${state.mapRowLetter === r.letter ? 'active' : ''} ${hasSearch && r.matchedCount > 0 ? 'matched' : ''}" data-mrow="${esc(r.letter)}">
+                            <span>${esc(r.letter)}</span>
+                            <small>${r.occupiedShelves}/${r.totalShelves}</small>
+                        </button>
+                    `).join('')}
+                    ${model.otherLocations.length > 0 ? `
+                        <button type="button" class="map-row-chip ${state.mapRowLetter === 'OTHER' ? 'active' : ''}" data-mrow="OTHER">
+                            <span>Ostale</span>
+                            <small>${model.otherLocations.length} lok.</small>
+                        </button>
+                    ` : ''}
+                    ${model.rows.length > 1 ? `
+                        <button type="button" class="map-row-chip ${state.mapRowLetter === 'ALL' ? 'active' : ''}" data-mrow="ALL">
+                            <span>Vse vrste</span>
+                            <small>${model.rows.length}</small>
+                        </button>
+                    ` : ''}
+                </div>
+            </div>
+
+            <div id="mapGridHost">
+                ${state.mapRowLetter === 'OTHER'
+                    ? `
+                        <div class="card">
+                            <h3 class="card-title" style="margin-bottom:10px;">Ostale lokacije (${model.otherLocations.length})</h3>
+                            <div class="map-rack-grid">${model.otherLocations.map(renderCellBtn).join('')}</div>
+                        </div>
+                    `
+                    : (rowsToShow.length === 0
+                        ? `<div class="card"><p class="muted">Ni konfiguriranih vrst regalov.</p></div>`
+                        : rowsToShow.map((row) => `
+                            <div class="card map-row-section">
+                                <div class="map-row-section-head">
+                                    <h3 class="card-title" style="margin:0;">Vrsta ${esc(row.letter)}</h3>
+                                    <span class="muted">${row.occupiedShelves}/${row.totalShelves} polic · ${row.totalBoxes} škatel</span>
+                                </div>
+                                <div class="map-rack-grid">
+                                    ${row.racks.map((col) => `
+                                        <div class="map-rack-col">
+                                            <div class="map-rack-head">
+                                                <span>Regal ${esc(col.rackKey)}</span>
+                                                <span class="muted">${col.totalBoxes} šk.</span>
+                                            </div>
+                                            ${col.shelvesTopDown.map(renderCellBtn).join('')}
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            </div>
+                        `).join(''))}
+            </div>
+        `;
+
+        const mapInp = document.getElementById('mapSearchInput');
+        mapInp?.addEventListener('input', () => {
+            state.mapQuery = mapInp.value;
+            const pos = mapInp.selectionStart || 0;
+            renderZemljevidTab(container);
+            const refreshed = document.getElementById('mapSearchInput');
+            if (refreshed) {
+                refreshed.focus();
+                refreshed.setSelectionRange(pos, pos);
+            }
+        });
+
+        document.getElementById('btnMapLayoutSetup')?.addEventListener('click', () => {
+            state.policeSubTab = 'qrlabels';
+            switchTab('police');
+        });
+
+        document.getElementById('mapFilterChips')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-mf]');
+            if (!btn) return;
+            state.mapFilter = btn.dataset.mf;
+            renderZemljevidTab(container);
+        });
+
+        document.getElementById('mapRowBar')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-mrow]');
+            if (!btn) return;
+            state.mapRowLetter = btn.dataset.mrow;
+            renderZemljevidTab(container);
+        });
+
+        document.getElementById('mapGridHost')?.addEventListener('click', (e) => {
+            const cell = e.target.closest('button[data-map-shelf]');
+            if (!cell) return;
+            openShelfDetailModal(cell.dataset.mapShelf);
+        });
+    }
+
+    // --- PAKET B: GLOBALNO ISKANJE (Ctrl+K / /) IN USB ČITALNIK ---
+    function openGlobalSearchModal() {
+        const shelfModel = buildWebRackMapModel('');
+        const quickCommands = [
+            { id: 'cmd_izdaja', title: '📦 Nova izdaja blaga', sub: 'Odpri blagajno in košarico izdaje', run: () => { closeModal(); switchTab('izdaja'); } },
+            { id: 'cmd_inventura', title: '📋 Inventura in štetje', sub: 'Odpri voden popis zalog', run: () => { closeModal(); switchTab('inventura'); } },
+            { id: 'cmd_zemljevid', title: '🗺️ Zemljevid regalov', sub: 'Vizualni pregled zasedenosti A/0/0–Z/5/5', run: () => { closeModal(); switchTab('zemljevid'); } },
+            { id: 'cmd_new_art', title: '+ Dodaj nov artikel', sub: 'Ustvari nov izdelek v bazi', run: () => openArticleEditModal(null) },
+            { id: 'cmd_barcodes', title: '🔗 Upravljaj črtne kode', sub: 'Poveži EAN kode s šiframi', run: () => openBarcodeManagerModal() },
+            { id: 'cmd_qr', title: '🏷️ QR nalepke regalov (6×6 cm)', sub: 'Konfigurator in PDF tisk', run: () => { state.policeSubTab = 'qrlabels'; closeModal(); switchTab('police'); } },
+        ];
+
+        let selectedIdx = 0;
+        let currentActions = [];
+
+        openModal({
+            title: 'Hitro globalno iskanje',
+            subtitle: 'Išči artikle, črtne kode, regale ali hitre ukaze (↑/↓, Enter)',
+            bodyHtml: `
+                <div class="field">
+                    <input id="globalSearchInput" type="text" placeholder="Vpiši SKU, naziv, črtno kodo ali oznako police (npr. A/0/1)..." autofocus>
+                </div>
+                <div id="globalSearchResults" style="max-height:380px;overflow-y:auto;"></div>
+            `,
+            onMount: () => {
+                const inp = document.getElementById('globalSearchInput');
+                const host = document.getElementById('globalSearchResults');
+
+                function renderResults() {
+                    if (!host) return;
+                    const q = String(inp?.value || '').trim().toLowerCase();
+                    currentActions = [];
+
+                    const artHits = (q
+                        ? state.items.filter((it) => itemMatchesQuery(it, q))
+                        : state.items
+                    ).slice(0, 7);
+
+                    const shelfList = Object.values(shelfModel.allCellsByCode)
+                        .filter((c) => c.totalBoxes > 0 || (q && c.code.toLowerCase().includes(q)))
+                        .filter((c) => !q || c.code.toLowerCase().includes(q) || c.entries.some((e) => e.name.toLowerCase().includes(q) || e.sku.toLowerCase().includes(q)))
+                        .slice(0, 5);
+
+                    const cmdHits = quickCommands.filter((cm) =>
+                        !q || cm.title.toLowerCase().includes(q) || cm.sub.toLowerCase().includes(q)
+                    );
+
+                    const sections = [];
+                    if (artHits.length > 0) {
+                        sections.push(`<div class="cmd-group-title">Artikli (${artHits.length})</div><div class="cmd-list">` +
+                            artHits.map((it) => {
+                                const idx = currentActions.length;
+                                currentActions.push(() => openArticleDetailModal(it.sku));
+                                return `
+                                    <button type="button" class="cmd-row ${idx === selectedIdx ? 'selected' : ''}" data-cmd-idx="${idx}">
+                                        <div class="cmd-row-main">
+                                            <div class="cmd-row-title"><span class="sku-code">${esc(it.sku)}</span> · ${esc(it.name)}</div>
+                                            <div class="cmd-row-sub">Regal: ${esc(it.primaryShelf || '—')} · Zaloga: ${it.completeSets}</div>
+                                        </div>
+                                        <span class="pill ${it.completeSets > 0 ? 'ok' : 'danger'}">${it.completeSets}</span>
+                                    </button>
+                                `;
+                            }).join('') + `</div>`);
+                    }
+                    if (shelfList.length > 0) {
+                        sections.push(`<div class="cmd-group-title">Regali & police (${shelfList.length})</div><div class="cmd-list">` +
+                            shelfList.map((c) => {
+                                const idx = currentActions.length;
+                                currentActions.push(() => openShelfDetailModal(c.code));
+                                return `
+                                    <button type="button" class="cmd-row ${idx === selectedIdx ? 'selected' : ''}" data-cmd-idx="${idx}">
+                                        <div class="cmd-row-main">
+                                            <div class="cmd-row-title">Polica ${esc(c.code)}</div>
+                                            <div class="cmd-row-sub">${c.entries.length > 0 ? c.entries.slice(0, 2).map((e) => e.name).join(', ') : 'Prazna polica'}</div>
+                                        </div>
+                                        <span class="pill info">${c.totalBoxes} šk.</span>
+                                    </button>
+                                `;
+                            }).join('') + `</div>`);
+                    }
+                    if (cmdHits.length > 0) {
+                        sections.push(`<div class="cmd-group-title">Hitri ukazi</div><div class="cmd-list">` +
+                            cmdHits.map((cm) => {
+                                const idx = currentActions.length;
+                                currentActions.push(cm.run);
+                                return `
+                                    <button type="button" class="cmd-row ${idx === selectedIdx ? 'selected' : ''}" data-cmd-idx="${idx}">
+                                        <div class="cmd-row-main">
+                                            <div class="cmd-row-title">${esc(cm.title)}</div>
+                                            <div class="cmd-row-sub">${esc(cm.sub)}</div>
+                                        </div>
+                                    </button>
+                                `;
+                            }).join('') + `</div>`);
+                    }
+
+                    if (selectedIdx >= currentActions.length) selectedIdx = 0;
+                    host.innerHTML = sections.length > 0
+                        ? sections.join('')
+                        : '<p class="muted">Ni najdenih zadetkov za vneseni pojem.</p>';
+                }
+
+                renderResults();
+                inp?.focus();
+                inp?.addEventListener('input', () => {
+                    selectedIdx = 0;
+                    renderResults();
+                });
+                inp?.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'ArrowDown') {
+                        ev.preventDefault();
+                        if (currentActions.length > 0) {
+                            selectedIdx = (selectedIdx + 1) % currentActions.length;
+                            renderResults();
+                        }
+                    } else if (ev.key === 'ArrowUp') {
+                        ev.preventDefault();
+                        if (currentActions.length > 0) {
+                            selectedIdx = (selectedIdx - 1 + currentActions.length) % currentActions.length;
+                            renderResults();
+                        }
+                    } else if (ev.key === 'Enter' && currentActions[selectedIdx]) {
+                        ev.preventDefault();
+                        currentActions[selectedIdx]();
+                    }
+                });
+                host?.addEventListener('click', (ev) => {
+                    const row = ev.target.closest('button[data-cmd-idx]');
+                    if (!row) return;
+                    const idx = Number(row.dataset.cmdIdx);
+                    if (currentActions[idx]) currentActions[idx]();
+                });
+            },
+        });
+    }
+
+    function handleGlobalUsbScan(rawCode) {
+        const code = String(rawCode || '').trim();
+        if (!code || !state.user) return;
+        const shelfQr = extractShelfQrCode(code);
+        if (shelfQr) {
+            if (state.activeTab === 'inventura' && activeAuditScanHandler) {
+                activeAuditScanHandler(code);
+                return;
+            }
+            const parsed = parseGridShelfCode(shelfQr);
+            if (parsed) state.mapRowLetter = parsed.letter;
+            showToast(`USB sken regala: ${shelfQr}`);
+            switchTab('zemljevid');
+            openShelfDetailModal(shelfQr);
+            return;
+        }
+        if (state.activeTab === 'inventura' && activeAuditScanHandler) {
+            activeAuditScanHandler(code);
+            return;
+        }
+        const hit = findItemByCodeOrQuery(code);
+        if (state.activeTab === 'izdaja') {
+            if (hit) addToDispatchCart(hit.item.sku, 'complete_set');
+            else openPairUnknownBarcodeModal(code);
+            return;
+        }
+        if (hit) {
+            openArticleDetailModal(hit.item.sku);
+        } else {
+            openPairUnknownBarcodeModal(code);
+        }
+    }
+
     // --- SHELL & ROUTING ---
-    async function switchTab(tab) {
-        state.activeTab = tab;
+    async function switchTab(tab, opts = {}) {
+        const cleanTab = VALID_TABS.includes(tab) ? tab : 'pregled';
+        state.activeTab = cleanTab;
+        if (opts.updateHash !== false && window.location.hash !== `#${cleanTab}`) {
+            window.location.hash = `#${cleanTab}`;
+        }
         document.querySelectorAll('.tab-btn[data-tab]').forEach((b) => {
-            b.classList.toggle('active', b.dataset.tab === tab);
+            b.classList.toggle('active', b.dataset.tab === cleanTab);
         });
         renderTabContent();
         try {
-            if (tab === 'pregled') { await loadDashboard(); renderTabContent(); }
-            if (tab === 'police') { await loadPoliceData(); renderTabContent(); }
-            if (tab === 'premiki') { await loadLogs(); renderTabContent(); }
-            if (tab === 'uporabniki') {
+            if (cleanTab === 'pregled') { await loadDashboard(); renderTabContent(); }
+            if (cleanTab === 'police') { await loadPoliceData(); renderTabContent(); }
+            if (cleanTab === 'premiki') { await loadLogs(); renderTabContent(); }
+            if (cleanTab === 'uporabniki') {
                 await Promise.all([
                     loadAppRelease(),
                     state.user?.role === 'admin' ? loadAdminUsers() : Promise.resolve(),
@@ -3926,24 +4744,31 @@
     function renderTabContent() {
         const container = document.getElementById('tabContent');
         if (!container) return;
+        if (state.activeTab !== 'inventura') {
+            activeAuditScanHandler = null;
+        }
         if (state.activeTab === 'pregled') renderPregledTab(container);
         else if (state.activeTab === 'izdaja') renderIzdajaTab(container);
         else if (state.activeTab === 'inventura') renderInventuraTab(container);
         else if (state.activeTab === 'zaloga') renderZalogaTab(container);
+        else if (state.activeTab === 'zemljevid') renderZemljevidTab(container);
         else if (state.activeTab === 'police') renderPoliceTab(container);
         else if (state.activeTab === 'premiki') renderPremikiTab(container);
         else if (state.activeTab === 'uporabniki') renderUporabnikiTab(container);
+        updateTabBadges();
     }
 
     function renderMainShell() {
+        const isAdmin = state.user?.role === 'admin';
         const tabs = [
             ['pregled', 'Pregled'],
             ['izdaja', 'Izdaja'],
             ['inventura', 'Inventura'],
             ['zaloga', 'Zaloga'],
+            ['zemljevid', 'Zemljevid'],
             ['police', 'Police & Škatle'],
             ['premiki', 'Premiki'],
-            ['uporabniki', 'Uporabniki & Sinhro'],
+            ['uporabniki', isAdmin ? 'Administracija' : 'Profil & Sinhro'],
         ];
 
         appRoot.innerHTML = `
@@ -3953,11 +4778,12 @@
                         <div class="brand-badge">S</div>
                         <div>
                             <div class="brand-title">Skladišče Portal</div>
-                            <div class="brand-meta">${esc(state.user.displayName)} (${state.user.role === 'admin' ? 'Skrbnik' : 'Osebje'})</div>
+                            <div class="brand-meta">${esc(state.user.displayName)} (${isAdmin ? 'Skrbnik' : 'Osebje'})</div>
                         </div>
                     </div>
                     <div class="topbar-actions">
                         <span class="pill ok" id="syncMetaPill">Povezan</span>
+                        <button type="button" class="btn btn-sm" id="btnTopbarSearch" title="Hitro iskanje (Ctrl+K ali /)">🔍 Išči (Ctrl+K)</button>
                         <button type="button" class="btn btn-primary btn-sm" id="btnTopbarScan">📷 Skeniraj</button>
                         <button type="button" class="btn btn-sm" id="btnThemeToggle">${state.theme === 'dark' ? '☀️ Svetla tema' : '🌙 Temna tema'}</button>
                         <button type="button" class="btn btn-sm" id="btnQuickRefresh">Osveži</button>
@@ -3966,7 +4792,10 @@
                 </div>
                 <nav class="nav-tabs">
                     ${tabs.map(([id, lbl]) => `
-                        <button type="button" class="tab-btn ${state.activeTab === id ? 'active' : ''}" data-tab="${id}">${lbl}</button>
+                        <button type="button" class="tab-btn ${state.activeTab === id ? 'active' : ''}" data-tab="${id}">
+                            <span>${lbl}</span>
+                            <span class="tab-badge" id="tabBadge_${id}" hidden></span>
+                        </button>
                     `).join('')}
                 </nav>
             </header>
@@ -3979,6 +4808,7 @@
             b.addEventListener('click', () => switchTab(b.dataset.tab));
         });
 
+        document.getElementById('btnTopbarSearch')?.addEventListener('click', openGlobalSearchModal);
         document.getElementById('btnTopbarScan')?.addEventListener('click', () => openUniversalCameraScanner('barcode'));
         document.getElementById('btnThemeToggle')?.addEventListener('click', toggleTheme);
         document.getElementById('btnQuickRefresh')?.addEventListener('click', async () => {
@@ -4023,6 +4853,65 @@
         }
         renderMainShell();
     }
+
+    window.addEventListener('hashchange', () => {
+        if (!state.user) return;
+        const hashTab = getTabFromHash();
+        if (hashTab !== state.activeTab) {
+            switchTab(hashTab, { updateHash: false });
+        }
+    });
+
+    // Globalne bližnjice (Ctrl+K / /) in zajem USB čitalnika (wedge)
+    let usbBuffer = '';
+    let usbLastKeyMs = 0;
+    const isEditableElement = (el) => {
+        if (!el) return false;
+        const tag = String(el.tagName || '').toUpperCase();
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
+
+    document.addEventListener('keydown', (e) => {
+        if (!state.user) return;
+        const keyLower = String(e.key || '').toLowerCase();
+
+        if ((e.ctrlKey || e.metaKey) && keyLower === 'k') {
+            e.preventDefault();
+            openGlobalSearchModal();
+            return;
+        }
+        if (e.key === '/' && !state.modalOpen && !isEditableElement(e.target)) {
+            e.preventDefault();
+            openGlobalSearchModal();
+            return;
+        }
+
+        if (state.modalOpen || isEditableElement(e.target)) {
+            usbBuffer = '';
+            return;
+        }
+
+        const now = Date.now();
+        if (e.key === 'Enter') {
+            if (usbBuffer.length >= 4 && (now - usbLastKeyMs) <= 250) {
+                e.preventDefault();
+                const code = usbBuffer.trim();
+                usbBuffer = '';
+                handleGlobalUsbScan(code);
+            } else {
+                usbBuffer = '';
+            }
+            return;
+        }
+
+        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if ((now - usbLastKeyMs) > 90) {
+                usbBuffer = '';
+            }
+            usbBuffer += e.key;
+            usbLastKeyMs = now;
+        }
+    });
 
     bootstrap();
 })();
