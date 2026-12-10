@@ -24,6 +24,13 @@ class FeedbackManager(private val context: Context) {
         }
     }
 
+    fun playWarningTone() {
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 95)
+            tg.startTone(ToneGenerator.TONE_PROP_NACK, 180)
+        }
+    }
+
     fun vibrateSuccess() {
         runCatching {
             val vibrator = getVibrator() ?: return
@@ -32,6 +39,18 @@ class FeedbackManager(private val context: Context) {
             } else {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(longArrayOf(0, 60, 40, 60), -1)
+            }
+        }
+    }
+
+    fun vibrateWarning() {
+        runCatching {
+            val vibrator = getVibrator() ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 110, 70, 110), -1))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(longArrayOf(0, 110, 70, 110), -1)
             }
         }
     }

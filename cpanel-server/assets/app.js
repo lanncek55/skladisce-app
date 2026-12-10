@@ -82,6 +82,8 @@
         auditSearch: '',
         auditNote: '',
         auditMap: {},
+        auditCompletedShelves: [],
+        auditUndoStack: [],
 
         // Zaloga
         invQuery: '',
@@ -246,16 +248,39 @@
     function saveAuditDraft() {
         try {
             const counted = {};
+            const unexpectedRows = [];
             for (const [k, v] of Object.entries(state.auditMap)) {
-                if (v.isCounted) counted[k] = v.countedCount;
+                if (v.isCounted) {
+                    counted[k] = v.countedCount;
+                    if (v.isUnexpected) {
+                        unexpectedRows.push({
+                            stockId: v.stockId,
+                            sku: v.sku,
+                            name: v.name,
+                            boxNum: v.boxNum,
+                            boxTotal: v.boxTotal,
+                            shelf: v.shelf,
+                            warehouse: v.warehouse,
+                            countedCount: v.countedCount,
+                        });
+                    }
+                }
             }
-            if (Object.keys(counted).length === 0 && !state.auditNote.trim()) {
+            if (
+                Object.keys(counted).length === 0 &&
+                !state.auditNote.trim() &&
+                state.auditCompletedShelves.length === 0 &&
+                state.auditShelfFilter === 'all'
+            ) {
                 localStorage.removeItem(AUDIT_DRAFT_KEY);
                 return;
             }
             localStorage.setItem(AUDIT_DRAFT_KEY, JSON.stringify({
                 note: state.auditNote,
+                activeShelf: state.auditShelfFilter,
+                completedShelves: state.auditCompletedShelves,
                 counted,
+                unexpectedRows,
                 savedAt: new Date().toISOString(),
             }));
         } catch {
@@ -272,7 +297,16 @@
         if (draft && typeof draft.note === 'string' && !state.auditNote) {
             state.auditNote = draft.note;
         }
+        if (draft && Array.isArray(draft.completedShelves)) {
+            state.auditCompletedShelves = draft.completedShelves.slice();
+        }
+        if (draft && typeof draft.activeShelf === 'string' && draft.activeShelf && state.auditShelfFilter === 'all') {
+            state.auditShelfFilter = draft.activeShelf;
+        }
         const draftCounts = (draft && draft.counted) || {};
+
+        const prevUnexpected = Object.values(state.auditMap).filter((r) => r.isUnexpected && r.isCounted);
+        const draftUnexpected = Array.isArray(draft?.unexpectedRows) ? draft.unexpectedRows : [];
 
         const nextMap = {};
         for (const item of state.items) {
@@ -287,6 +321,7 @@
                             boxTotal: item.boxTotal,
                             barcodes: item.barcodes || [],
                             bookCount: loc.count,
+                            isUnexpected: false,
                         };
                     } else if (draftCounts[key] !== undefined) {
                         nextMap[key] = {
@@ -301,6 +336,7 @@
                             bookCount: loc.count,
                             countedCount: Math.max(0, Number(draftCounts[key]) || 0),
                             isCounted: true,
+                            isUnexpected: false,
                         };
                     } else {
                         nextMap[key] = {
@@ -315,10 +351,31 @@
                             bookCount: loc.count,
                             countedCount: loc.count,
                             isCounted: false,
+                            isUnexpected: false,
                         };
                     }
                 }
             }
+        }
+
+        const unexpectedList = prevUnexpected.length > 0 ? prevUnexpected : draftUnexpected;
+        for (const u of unexpectedList) {
+            if (!u || !u.stockId || nextMap[u.stockId]) continue;
+            const art = state.items.find((i) => i.sku === u.sku);
+            nextMap[u.stockId] = {
+                stockId: u.stockId,
+                sku: u.sku,
+                name: art ? art.name : u.name,
+                boxNum: Math.max(1, Number(u.boxNum) || 1),
+                boxTotal: Math.max(1, art ? art.boxTotal : (Number(u.boxTotal) || 1)),
+                barcodes: art ? (art.barcodes || []) : [],
+                shelf: u.shelf,
+                warehouse: u.warehouse || 'zgornje',
+                bookCount: 0,
+                countedCount: Math.max(0, Number(u.countedCount) || 0),
+                isCounted: true,
+                isUnexpected: true,
+            };
         }
         state.auditMap = nextMap;
     }
@@ -570,6 +627,8 @@
                 if (remoteWiped) {
                     state.auditMap = {};
                     state.auditNote = '';
+                    state.auditCompletedShelves = [];
+                    state.auditUndoStack = [];
                     clearAuditDraft();
                     state.dispatchCart = [];
                     state.syncMeta = st;
@@ -1343,7 +1402,7 @@
         return Object.values(state.auditMap)
             .filter((r) => {
                 if (state.auditWhFilter !== 'all' && r.warehouse !== state.auditWhFilter) return false;
-                if (state.auditShelfFilter !== 'all' && r.shelf !== state.auditShelfFilter) return false;
+                if (state.auditShelfFilter !== 'all' && r.shelf.toLowerCase() !== state.auditShelfFilter.toLowerCase()) return false;
                 if (state.auditStatusFilter === 'diff' && (!r.isCounted || r.countedCount === r.bookCount)) return false;
                 if (state.auditStatusFilter === 'uncounted' && r.isCounted) return false;
                 if (q) {
@@ -1357,21 +1416,153 @@
             .sort((a, b) => a.shelf.localeCompare(b.shelf) || a.sku.localeCompare(b.sku) || a.boxNum - b.boxNum);
     }
 
+    function getAuditShelfSummaries() {
+        const map = {};
+        for (const r of Object.values(state.auditMap)) {
+            if (state.auditWhFilter !== 'all' && r.warehouse !== state.auditWhFilter) continue;
+            const sh = r.shelf || 'Brez lokacije';
+            if (!map[sh]) {
+                map[sh] = {
+                    shelf: sh,
+                    total: 0,
+                    counted: 0,
+                    diffs: 0,
+                    completed: state.auditCompletedShelves.some((s) => s.toLowerCase() === sh.toLowerCase()),
+                };
+            }
+            map[sh].total++;
+            if (r.isCounted) {
+                map[sh].counted++;
+                if (r.countedCount !== r.bookCount) map[sh].diffs++;
+            }
+        }
+        if (state.auditShelfFilter !== 'all' && !map[state.auditShelfFilter]) {
+            map[state.auditShelfFilter] = {
+                shelf: state.auditShelfFilter,
+                total: 0,
+                counted: 0,
+                diffs: 0,
+                completed: state.auditCompletedShelves.some((s) => s.toLowerCase() === state.auditShelfFilter.toLowerCase()),
+            };
+        }
+        return Object.values(map).sort((a, b) => a.shelf.localeCompare(b.shelf));
+    }
+
     function refreshAuditHeaderMetrics() {
         const all = Object.values(state.auditMap);
         const countedCount = all.filter((r) => r.isCounted).length;
         const diffRows = all.filter((r) => r.isCounted && r.countedCount !== r.bookCount);
         const pct = all.length > 0 ? Math.round((countedCount / all.length) * 100) : 0;
+        const summaries = getAuditShelfSummaries();
+        const doneShelves = summaries.filter((s) => s.completed).length;
 
         const lbl = document.getElementById('auditProgressLabel');
-        if (lbl) lbl.textContent = `Prešteto ${countedCount} / ${all.length} pozicij (${pct}%) · Neskladja: ${diffRows.length}`;
+        if (lbl) {
+            lbl.textContent = `Prešteto ${countedCount} / ${all.length} pozicij (${pct}%) · Zaključene police: ${doneShelves}/${summaries.length} · Neskladja: ${diffRows.length}`;
+        }
         const fill = document.getElementById('auditProgressFill');
         if (fill) fill.style.width = `${pct}%`;
+
+        const undoBtn = document.getElementById('btnAuditUndo');
+        if (undoBtn) undoBtn.disabled = state.auditUndoStack.length === 0;
+
         const applyBtn = document.getElementById('btnApplyAudit');
         if (applyBtn) {
             applyBtn.disabled = diffRows.length === 0;
-            applyBtn.textContent = `Uskladi zalogo (${diffRows.length} sprememb)`;
+            applyBtn.textContent = `Preglej in uskladi (${diffRows.length} sprememb)`;
         }
+
+        const banner = document.getElementById('auditShelfActionBanner');
+        if (banner) {
+            if (state.auditShelfFilter === 'all') {
+                banner.innerHTML = '';
+            } else {
+                const sh = state.auditShelfFilter;
+                const shRows = Object.values(state.auditMap).filter((r) => r.shelf.toLowerCase() === sh.toLowerCase());
+                const uncounted = shRows.filter((r) => !r.isCounted).length;
+                const isDone = state.auditCompletedShelves.some((s) => s.toLowerCase() === sh.toLowerCase());
+                banner.innerHTML = `
+                    <div class="row-gap no-print" style="margin-bottom:12px;padding:10px 12px;border-radius:10px;border:1px solid ${isDone ? 'rgba(52,211,153,0.45)' : 'var(--border-bright)'};background:${isDone ? 'var(--success-bg)' : 'var(--bg-primary)'};justify-content:space-between;">
+                        <div>
+                            <strong>${isDone ? `✅ Polica ${esc(sh)} zaključena` : `🔄 Aktivna polica: ${esc(sh)}`}</strong>
+                            <span class="muted" style="margin-left:8px;">${uncounted === 0 ? 'Vse pozicije na polici so preštete.' : `Še ${uncounted} nepreštetih pozicij.`}</span>
+                        </div>
+                        <button type="button" class="btn btn-sm ${isDone ? '' : 'btn-success'}" id="btnToggleFinishShelf">${isDone ? 'Ponovno odpri polico' : `✓ Zaključi polico ${esc(sh)}`}</button>
+                    </div>
+                `;
+                document.getElementById('btnToggleFinishShelf')?.addEventListener('click', () => {
+                    if (isDone) {
+                        state.auditCompletedShelves = state.auditCompletedShelves.filter((s) => s.toLowerCase() !== sh.toLowerCase());
+                        saveAuditDraft();
+                        refreshAuditHeaderMetrics();
+                        renderAuditShelfSelectOptions();
+                    } else {
+                        openAuditFinishShelfModal(sh);
+                    }
+                });
+            }
+        }
+    }
+
+    function renderAuditShelfSelectOptions() {
+        const sel = document.getElementById('auditShelfSelect');
+        if (!sel) return;
+        const summaries = getAuditShelfSummaries();
+        sel.innerHTML = `<option value="all">Vse police (${summaries.length})</option>` +
+            summaries.map((sc) => {
+                const ic = sc.completed ? '✅' : (sc.counted > 0 ? '🔄' : '⬜');
+                return `<option value="${esc(sc.shelf)}" ${state.auditShelfFilter === sc.shelf ? 'selected' : ''}>${ic} ${esc(sc.shelf)} (${sc.counted}/${sc.total})</option>`;
+            }).join('');
+    }
+
+    function openAuditFinishShelfModal(shelf) {
+        const uncounted = Object.values(state.auditMap).filter(
+            (r) => !r.isCounted && r.shelf.toLowerCase() === shelf.toLowerCase()
+        );
+        if (uncounted.length === 0) {
+            if (!state.auditCompletedShelves.some((s) => s.toLowerCase() === shelf.toLowerCase())) {
+                state.auditCompletedShelves.push(shelf);
+            }
+            saveAuditDraft();
+            showToast(`✅ Polica ${shelf} zaključena.`);
+            refreshAuditHeaderMetrics();
+            renderAuditShelfSelectOptions();
+            return;
+        }
+        openModal({
+            title: `Zaključi polico ${shelf}?`,
+            subtitle: `${uncounted.length} pozicij na tej polici še ni bilo preštetih.`,
+            bodyHtml: `
+                <div style="max-height:180px;overflow-y:auto;margin-bottom:12px;">
+                    ${uncounted.slice(0, 10).map((u) => `<div class="muted" style="margin-bottom:4px;">• ${esc(u.name)} (Šk.${u.boxNum}/${u.boxTotal}) · sistem: <strong>${u.bookCount}</strong></div>`).join('')}
+                    ${uncounted.length > 10 ? `<div class="muted">… in še ${uncounted.length - 10}</div>` : ''}
+                </div>
+                <div style="display:flex;flex-direction:column;gap:8px;">
+                    <button type="button" class="btn btn-danger" id="btnFinishShelfZero">Označi manjkajoče kot 0 kos (manjka)</button>
+                    <button type="button" class="btn btn-success" id="btnFinishShelfOk">Potrdi knjižno stanje (vse je na polici)</button>
+                </div>
+            `,
+            footHtml: `<button type="button" class="btn" id="btnFinishShelfBack">Vrni se na štetje</button>`,
+            small: true,
+            onMount: () => {
+                document.getElementById('btnFinishShelfBack')?.addEventListener('click', closeModal);
+                const finishWith = (asZero) => {
+                    for (const u of uncounted) {
+                        u.countedCount = asZero ? 0 : u.bookCount;
+                        u.isCounted = true;
+                    }
+                    if (!state.auditCompletedShelves.some((s) => s.toLowerCase() === shelf.toLowerCase())) {
+                        state.auditCompletedShelves.push(shelf);
+                    }
+                    saveAuditDraft();
+                    closeModal();
+                    showToast(`✅ Polica ${shelf} zaključena.`);
+                    renderTabContent();
+                };
+                document.getElementById('btnFinishShelfZero')?.addEventListener('click', () => finishWith(true));
+                document.getElementById('btnFinishShelfOk')?.addEventListener('click', () => finishWith(false));
+            },
+        });
     }
 
     function updateAuditDiffCell(stockId) {
@@ -1396,6 +1587,7 @@
         const filtered = getFilteredAuditRows();
         if (filtered.length === 0) {
             tbody.innerHTML = `<tr><td colspan="6" class="muted">Ni vrstic za trenutni filter.</td></tr>`;
+            refreshAuditHeaderMetrics();
             return;
         }
         tbody.innerHTML = filtered.map((r) => {
@@ -1405,7 +1597,7 @@
             return `
                 <tr>
                     <td>
-                        <div class="sku-code">${esc(r.sku)}</div>
+                        <div class="sku-code">${esc(r.sku)} ${r.isUnexpected ? '<span class="pill warn">VIŠEK</span>' : ''}</div>
                         <div>${esc(r.name)}</div>
                         <div class="muted">Škatla ${r.boxNum}/${r.boxTotal}</div>
                     </td>
@@ -1419,7 +1611,7 @@
                             <button type="button" class="btn btn-sm no-print" data-act="audit-dec" data-id="${esc(r.stockId)}">−</button>
                             <input type="number" min="0" value="${r.countedCount}" data-act="audit-input" data-id="${esc(r.stockId)}">
                             <button type="button" class="btn btn-sm no-print" data-act="audit-inc" data-id="${esc(r.stockId)}">+</button>
-                            <button type="button" class="btn btn-sm no-print" title="Označi kot OK" data-act="audit-match" data-id="${esc(r.stockId)}">✓</button>
+                            ${r.isUnexpected ? '' : `<button type="button" class="btn btn-sm no-print" title="Označi kot OK" data-act="audit-match" data-id="${esc(r.stockId)}">✓</button>`}
                         </div>
                     </td>
                     <td id="diff_${esc(r.stockId)}"><span class="pill ${pillCls}">${pillTxt}</span></td>
@@ -1443,10 +1635,7 @@
     }
 
     function renderInventuraTab(container) {
-        const all = Object.values(state.auditMap);
-        const shelfSet = new Set(all.filter((r) => state.auditWhFilter === 'all' || r.warehouse === state.auditWhFilter).map((r) => r.shelf));
-        if (state.auditShelfFilter && state.auditShelfFilter !== 'all') shelfSet.add(state.auditShelfFilter);
-        const shelves = Array.from(shelfSet).sort();
+        const summaries = getAuditShelfSummaries();
 
         container.innerHTML = `
             <div class="print-only">
@@ -1461,6 +1650,7 @@
                     </div>
                     <div class="row-gap">
                         <button type="button" class="btn btn-primary btn-sm" id="btnAuditScanCam">📷 Skeniraj v inventuro</button>
+                        <button type="button" class="btn btn-sm" id="btnAuditUndo">↩ Razveljavi</button>
                         <button type="button" class="btn btn-sm" id="btnAuditPrint">Natisni zapisnik</button>
                         <button type="button" class="btn btn-sm" id="btnAuditCsv">Izvoz CSV</button>
                         <button type="button" class="btn btn-danger btn-sm" id="btnAuditReset">Ponastavi štetje</button>
@@ -1472,17 +1662,17 @@
                         <option value="all">Vsa skladišča</option>
                         ${state.warehouses.map((w) => `<option value="${esc(w.id)}" ${state.auditWhFilter === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}
                     </select>
-                    <select id="auditShelfSelect" style="max-width:210px;">
-                        <option value="all">Vse police</option>
-                        ${shelves.map((s) => `<option value="${esc(s)}" ${state.auditShelfFilter === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+                    <select id="auditShelfSelect" style="max-width:240px;">
+                        <option value="all">Vse police (${summaries.length})</option>
                     </select>
                     <select id="auditStatusSelect" style="max-width:190px;">
                         <option value="all" ${state.auditStatusFilter === 'all' ? 'selected' : ''}>Vse vrstice</option>
                         <option value="diff" ${state.auditStatusFilter === 'diff' ? 'selected' : ''}>Samo razlike</option>
                         <option value="uncounted" ${state.auditStatusFilter === 'uncounted' ? 'selected' : ''}>Še neprešteto</option>
                     </select>
-                    <input id="auditScanInput" type="text" value="${esc(state.auditSearch)}" placeholder="Išči ali skeniraj + Enter (+1)..." style="flex:1;min-width:200px;">
+                    <input id="auditScanInput" type="text" value="${esc(state.auditSearch)}" placeholder="Išči ali skeniraj (QR regala / artikel) + Enter..." style="flex:1;min-width:210px;">
                 </div>
+                <div id="auditShelfActionBanner"></div>
                 <div class="table-wrap">
                     <table>
                         <thead>
@@ -1493,7 +1683,7 @@
                 </div>
                 <div class="row-gap no-print" style="margin-top:14px;justify-content:space-between;">
                     <input id="auditNoteInput" type="text" value="${esc(state.auditNote)}" placeholder="Opomba inventure (npr. Mesečni popis)" style="flex:1;min-width:220px;">
-                    <button type="button" class="btn btn-success" id="btnApplyAudit">Uskladi zalogo</button>
+                    <button type="button" class="btn btn-success" id="btnApplyAudit">Preglej in uskladi zalogo</button>
                 </div>
                 <div class="print-only">
                     <div class="print-signatures">
@@ -1504,7 +1694,176 @@
             </div>
         `;
 
+        renderAuditShelfSelectOptions();
         renderAuditTableRowsOnly();
+
+        function recordUndo(entry, wasAddedUnexpected = false) {
+            state.auditUndoStack.push({
+                stockId: entry.stockId,
+                prevCounted: !!entry.isCounted,
+                prevCount: entry.countedCount,
+                wasAddedUnexpected,
+                label: entry.name,
+            });
+            if (state.auditUndoStack.length > 30) state.auditUndoStack.shift();
+        }
+
+        function incrementExistingAuditRow(match) {
+            recordUndo(match, false);
+            match.countedCount = (match.isCounted ? match.countedCount : 0) + 1;
+            match.isCounted = true;
+            saveAuditDraft();
+            showToast(`+1 na ${match.sku} (${match.shelf}): zdaj ${match.countedCount}`);
+            renderAuditTableRowsOnly();
+            renderAuditShelfSelectOptions();
+        }
+
+        function openWrongShelfResolutionModal(item, boxNum, lockedShelf) {
+            const boxBreakdown = (item.breakdown || []).find((b) => b.boxNum === boxNum);
+            const otherLocs = (boxBreakdown?.locations || []).filter(
+                (l) => !l.boxId && l.count > 0 && l.name.toLowerCase() !== lockedShelf.toLowerCase()
+            );
+            const firstRowOnShelf = Object.values(state.auditMap).find(
+                (r) => r.shelf.toLowerCase() === lockedShelf.toLowerCase()
+            );
+            const lockedWh = firstRowOnShelf?.warehouse || item.primaryWarehouse || 'zgornje';
+
+            openModal({
+                title: `Artikel na nepričakovani polici (${lockedShelf})`,
+                subtitle: `${item.name} (Šk.${boxNum}/${item.boxTotal}) ni knjižen na ${lockedShelf}.`,
+                small: true,
+                bodyHtml: `
+                    <p class="muted" style="margin-top:0;">
+                        ${otherLocs.length > 0
+                            ? `Knjiženo drugje: ${otherLocs.map((l) => `${esc(l.name)} (${l.count} kos)`).join(', ')}`
+                            : 'Ta škatla trenutno nima knjižene zaloge drugje.'}
+                    </p>
+                    <div style="display:flex;flex-direction:column;gap:8px;">
+                        <button type="button" class="btn btn-primary" id="btnWrongAddSurplus">Preštej na ${esc(lockedShelf)} kot VIŠEK (+1)</button>
+                        ${otherLocs.map((l, idx) => `
+                            <button type="button" class="btn" data-wrong-move="${idx}" data-from-id="${esc(l.stockId || '')}" data-from-shelf="${esc(l.name)}">
+                                Prestavi 1 kos: ${esc(l.name)} ➔ ${esc(lockedShelf)} (tam: ${l.count})
+                            </button>
+                        `).join('')}
+                    </div>
+                `,
+                footHtml: `<button type="button" class="btn" id="btnWrongCancel">Prekliči (pomota)</button>`,
+                onMount: (host) => {
+                    document.getElementById('btnWrongCancel')?.addEventListener('click', closeModal);
+                    document.getElementById('btnWrongAddSurplus')?.addEventListener('click', () => {
+                        const sid = `${item.sku}_b${boxNum}_${lockedShelf}`;
+                        const existing = state.auditMap[sid];
+                        if (existing) {
+                            incrementExistingAuditRow(existing);
+                        } else {
+                            const added = {
+                                stockId: sid,
+                                sku: item.sku,
+                                name: item.name,
+                                boxNum,
+                                boxTotal: Math.max(1, item.boxTotal || 1),
+                                barcodes: item.barcodes || [],
+                                shelf: lockedShelf,
+                                warehouse: lockedWh,
+                                bookCount: 0,
+                                countedCount: 0,
+                                isCounted: false,
+                                isUnexpected: true,
+                            };
+                            recordUndo(added, true);
+                            added.countedCount = 1;
+                            added.isCounted = true;
+                            state.auditMap[sid] = added;
+                            saveAuditDraft();
+                            showToast(`⚠ Dodan višek ${item.sku} na ${lockedShelf} (1 kos)`);
+                        }
+                        closeModal();
+                        renderTabContent();
+                    });
+                    host.querySelectorAll('button[data-wrong-move]').forEach((btn) => {
+                        btn.addEventListener('click', async () => {
+                            const fromStockId = btn.dataset.fromId || `${item.sku}_b${boxNum}_${btn.dataset.fromShelf}`;
+                            btn.disabled = true;
+                            try {
+                                await api('stock_move', {
+                                    method: 'POST',
+                                    body: { fromStockId, toShelf: lockedShelf, qty: 1 },
+                                });
+                                await refreshActiveData();
+                                buildAuditRowsFromInventory();
+                                const targetRow = Object.values(state.auditMap).find(
+                                    (r) => r.sku === item.sku && r.boxNum === boxNum && r.shelf.toLowerCase() === lockedShelf.toLowerCase()
+                                );
+                                if (targetRow) {
+                                    targetRow.countedCount = 1;
+                                    targetRow.isCounted = true;
+                                }
+                                saveAuditDraft();
+                                closeModal();
+                                showToast(`Prestavljeno na ${lockedShelf} in prešteto.`);
+                                renderTabContent();
+                            } catch (err) {
+                                btn.disabled = false;
+                                showToast(err.message, 'err');
+                            }
+                        });
+                    });
+                },
+            });
+        }
+
+        function applyAuditScanHit(term) {
+            const hit = findItemByCodeOrQuery(term);
+            if (!hit) return false;
+            const targetSku = hit.item.sku;
+            const boxFilter = hit.matchedBarcode ? hit.matchedBarcode.boxNum : null;
+
+            if (state.auditShelfFilter !== 'all') {
+                const shelfRows = Object.values(state.auditMap).filter(
+                    (r) => r.shelf.toLowerCase() === state.auditShelfFilter.toLowerCase() &&
+                        r.sku === targetSku &&
+                        (!boxFilter || r.boxNum === boxFilter)
+                );
+                if (shelfRows.length === 1) {
+                    incrementExistingAuditRow(shelfRows[0]);
+                    return true;
+                }
+                if (shelfRows.length > 1 && !boxFilter) {
+                    openModal({
+                        title: `Izberi škatlo (${hit.item.sku})`,
+                        subtitle: hit.item.name,
+                        small: true,
+                        bodyHtml: `<div style="display:flex;flex-direction:column;gap:8px;">
+                            ${shelfRows.map((sr) => `<button type="button" class="btn btn-primary" data-pick-box="${sr.boxNum}">Škatla ${sr.boxNum}/${sr.boxTotal} (sistem ${sr.bookCount})</button>`).join('')}
+                        </div>`,
+                        footHtml: `<button type="button" class="btn" id="btnCancelBoxPick">Prekliči</button>`,
+                        onMount: (host) => {
+                            document.getElementById('btnCancelBoxPick')?.addEventListener('click', closeModal);
+                            host.querySelectorAll('button[data-pick-box]').forEach((b) => {
+                                b.addEventListener('click', () => {
+                                    const bn = Number(b.dataset.pickBox);
+                                    const row = shelfRows.find((r) => r.boxNum === bn);
+                                    closeModal();
+                                    if (row) incrementExistingAuditRow(row);
+                                });
+                            });
+                        },
+                    });
+                    return true;
+                }
+                openWrongShelfResolutionModal(hit.item, boxFilter || 1, state.auditShelfFilter);
+                return true;
+            }
+
+            const rows = getFilteredAuditRows();
+            const match = rows.find((r) => r.sku === targetSku && (!boxFilter || r.boxNum === boxFilter))
+                || Object.values(state.auditMap).find((r) => r.sku === targetSku && (!boxFilter || r.boxNum === boxFilter));
+            if (match) {
+                incrementExistingAuditRow(match);
+                return true;
+            }
+            return false;
+        }
 
         document.getElementById('auditWhSelect')?.addEventListener('change', (e) => {
             state.auditWhFilter = e.target.value;
@@ -1513,6 +1872,7 @@
         });
         document.getElementById('auditShelfSelect')?.addEventListener('change', (e) => {
             state.auditShelfFilter = e.target.value;
+            saveAuditDraft();
             renderAuditTableRowsOnly();
         });
         document.getElementById('auditStatusSelect')?.addEventListener('change', (e) => {
@@ -1526,29 +1886,21 @@
             renderAuditTableRowsOnly();
         });
 
-        function applyAuditScanHit(term) {
-            const hit = findItemByCodeOrQuery(term);
-            const targetSku = hit ? hit.item.sku : term;
-            const boxFilter = hit && hit.matchedBarcode ? hit.matchedBarcode.boxNum : null;
-            const rows = getFilteredAuditRows();
-            const match = rows.find((r) => r.sku === targetSku && (!boxFilter || r.boxNum === boxFilter))
-                || Object.values(state.auditMap).find((r) => r.sku === targetSku && (!boxFilter || r.boxNum === boxFilter));
-            if (match) {
-                match.countedCount = (match.isCounted ? match.countedCount : 0) + 1;
-                match.isCounted = true;
-                saveAuditDraft();
-                showToast(`+1 na ${match.sku} (${match.shelf}): zdaj ${match.countedCount}`);
-                renderAuditTableRowsOnly();
-                return true;
-            }
-            return false;
-        }
-
         scanInp?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
                 const term = scanInp.value.trim();
                 if (!term) return;
+                const shelfQr = extractShelfQrCode(term);
+                if (shelfQr) {
+                    state.auditShelfFilter = shelfQr;
+                    state.auditSearch = '';
+                    scanInp.value = '';
+                    saveAuditDraft();
+                    showToast(`Regal inventure: ${shelfQr}`);
+                    renderTabContent();
+                    return;
+                }
                 if (applyAuditScanHit(term)) {
                     state.auditSearch = '';
                     scanInp.value = '';
@@ -1567,6 +1919,7 @@
                     const shelfQr = extractShelfQrCode(code);
                     if (shelfQr) {
                         state.auditShelfFilter = shelfQr;
+                        saveAuditDraft();
                         showToast(`Regal inventure: ${shelfQr}`);
                         renderTabContent();
                         return;
@@ -1576,6 +1929,20 @@
                     }
                 },
             });
+        });
+
+        document.getElementById('btnAuditUndo')?.addEventListener('click', () => {
+            const last = state.auditUndoStack.pop();
+            if (!last) return;
+            if (last.wasAddedUnexpected) {
+                delete state.auditMap[last.stockId];
+            } else if (state.auditMap[last.stockId]) {
+                state.auditMap[last.stockId].isCounted = last.prevCounted;
+                state.auditMap[last.stockId].countedCount = last.prevCount;
+            }
+            saveAuditDraft();
+            showToast(`Razveljavljeno: ${last.label}`);
+            renderTabContent();
         });
 
         const tbody = document.getElementById('auditTableBody');
@@ -1609,13 +1976,15 @@
         document.getElementById('btnAuditReset')?.addEventListener('click', () => {
             openConfirmModal({
                 title: 'Ponastavi štetje inventure?',
-                message: 'Vsa doslej prešteta števila v osnutku bodo izbrisana in ponastavljena na sistemsko stanje.',
+                message: 'Vsa doslej prešteta števila in zaključene police v osnutku bodo izbrisana in ponastavljena na sistemsko stanje.',
                 confirmLabel: 'Ponastavi',
                 danger: true,
                 onConfirm: () => {
                     clearAuditDraft();
                     state.auditMap = {};
                     state.auditNote = '';
+                    state.auditCompletedShelves = [];
+                    state.auditUndoStack = [];
                     buildAuditRowsFromInventory();
                     renderTabContent();
                     showToast('Štetje ponastavljeno.');
@@ -1623,40 +1992,86 @@
             });
         });
 
-        document.getElementById('btnApplyAudit')?.addEventListener('click', async () => {
+        document.getElementById('btnApplyAudit')?.addEventListener('click', () => {
             const changed = Object.values(state.auditMap).filter((r) => r.isCounted && r.countedCount !== r.bookCount);
             if (changed.length === 0) return;
-            const btn = document.getElementById('btnApplyAudit');
-            btn.disabled = true;
-            try {
-                const res = await api('audit_apply', {
-                    method: 'POST',
-                    body: {
-                        shelfFilter: state.auditShelfFilter,
-                        note: state.auditNote.trim(),
-                        entries: changed.map((r) => ({
-                            stockId: r.stockId,
-                            sku: r.sku,
-                            boxNum: r.boxNum,
-                            shelf: r.shelf,
-                            warehouse: r.warehouse,
-                            countedCount: r.countedCount,
-                        })),
-                    },
-                });
-                state.items = res.items || state.items;
-                if (res.syncMeta) state.syncMeta = res.syncMeta;
-                clearAuditDraft();
-                state.auditMap = {};
-                state.auditNote = '';
-                buildAuditRowsFromInventory();
-                updateTopBarMeta();
-                showToast(`Inventura shranjena (${res.adjustedCount} usklajenih pozicij).`);
-                renderTabContent();
-            } catch (err) {
-                btn.disabled = false;
-                showToast(err.message, 'err');
-            }
+
+            const surplus = changed.filter((r) => r.countedCount > r.bookCount).reduce((s, r) => s + (r.countedCount - r.bookCount), 0);
+            const shortage = changed.filter((r) => r.countedCount < r.bookCount).reduce((s, r) => s + (r.bookCount - r.countedCount), 0);
+            const hasLarge = changed.some((r) => Math.abs(r.countedCount - r.bookCount) >= 5);
+
+            openModal({
+                title: 'Predogled uskladitve zaloge',
+                subtitle: `${changed.length} sprememb bo zapisanih na strežnik.`,
+                bodyHtml: `
+                    <div class="row-gap" style="margin-bottom:10px;">
+                        <span class="pill info">${changed.length} sprememb</span>
+                        ${surplus > 0 ? `<span class="pill ok">+${surplus} višek</span>` : ''}
+                        ${shortage > 0 ? `<span class="pill danger">−${shortage} manko</span>` : ''}
+                    </div>
+                    ${hasLarge ? `<div class="pill warn" style="margin-bottom:10px;">⚠ Zaznano je večje odstopanje (5+ kos). Preveri pred potrditvijo!</div>` : ''}
+                    <div class="table-wrap" style="max-height:280px;overflow-y:auto;">
+                        <table>
+                            <thead><tr><th>Artikel</th><th>Polica</th><th>Sistem ➔ Prešteto</th><th>Razlika</th></tr></thead>
+                            <tbody>
+                                ${changed.map((r) => {
+                                    const d = r.countedCount - r.bookCount;
+                                    const sign = d > 0 ? `+${d}` : String(d);
+                                    return `<tr>
+                                        <td><div class="sku-code">${esc(r.sku)}</div><div>${esc(r.name)} (Šk.${r.boxNum})</div></td>
+                                        <td>${esc(r.shelf)}</td>
+                                        <td>${r.bookCount} ➔ <strong>${r.countedCount}</strong></td>
+                                        <td><span class="pill ${d > 0 ? 'info' : 'danger'}">${sign}</span></td>
+                                    </tr>`;
+                                }).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                `,
+                footHtml: `
+                    <button type="button" class="btn" id="btnCancelAuditPreview">Prekliči</button>
+                    <button type="button" class="btn btn-success" id="btnConfirmAuditPreview">Potrdi in zapiši v bazo</button>
+                `,
+                onMount: () => {
+                    document.getElementById('btnCancelAuditPreview')?.addEventListener('click', closeModal);
+                    document.getElementById('btnConfirmAuditPreview')?.addEventListener('click', async () => {
+                        const confirmBtn = document.getElementById('btnConfirmAuditPreview');
+                        if (confirmBtn) confirmBtn.disabled = true;
+                        try {
+                            const res = await api('audit_apply', {
+                                method: 'POST',
+                                body: {
+                                    shelfFilter: state.auditShelfFilter,
+                                    note: state.auditNote.trim(),
+                                    entries: changed.map((r) => ({
+                                        stockId: r.stockId,
+                                        sku: r.sku,
+                                        boxNum: r.boxNum,
+                                        shelf: r.shelf,
+                                        warehouse: r.warehouse,
+                                        countedCount: r.countedCount,
+                                    })),
+                                },
+                            });
+                            state.items = res.items || state.items;
+                            if (res.syncMeta) state.syncMeta = res.syncMeta;
+                            clearAuditDraft();
+                            state.auditMap = {};
+                            state.auditNote = '';
+                            state.auditCompletedShelves = [];
+                            state.auditUndoStack = [];
+                            buildAuditRowsFromInventory();
+                            updateTopBarMeta();
+                            closeModal();
+                            showToast(`Inventura shranjena (${res.adjustedCount} usklajenih pozicij).`);
+                            renderTabContent();
+                        } catch (err) {
+                            if (confirmBtn) confirmBtn.disabled = false;
+                            showToast(err.message, 'err');
+                        }
+                    });
+                },
+            });
         });
     }
 

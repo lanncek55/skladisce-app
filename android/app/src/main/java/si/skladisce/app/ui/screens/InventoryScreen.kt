@@ -22,13 +22,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -40,13 +40,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,23 +53,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import si.skladisce.app.data.model.InventoryItem
-import si.skladisce.app.ui.AppTab
 import si.skladisce.app.ui.MainViewModel
 import si.skladisce.app.ui.QuickScannerTarget
 import si.skladisce.app.ui.theme.SkladisceCard
 import si.skladisce.app.ui.theme.SkladisceColors
-import si.skladisce.app.ui.theme.StatTile
 import si.skladisce.app.ui.theme.StatusPill
 import si.skladisce.app.ui.theme.warehouseColor
-import si.skladisce.app.ui.theme.warehouseLabel
 
 @Composable
 fun InventoryScreen(viewModel: MainViewModel) {
     val allItems by viewModel.allItems.collectAsState()
     val filteredItems by viewModel.filteredInventory.collectAsState()
     val warehouses by viewModel.warehouses.collectAsState()
-    val mixedBoxes by viewModel.mixedBoxes.collectAsState()
-    val scattered by viewModel.scatteredItems.collectAsState()
     val activeReceiving by viewModel.activeReceivingSession.collectAsState()
 
     val searchQuery by viewModel.searchQuery.collectAsState()
@@ -80,219 +72,125 @@ fun InventoryScreen(viewModel: MainViewModel) {
     val stockFilter by viewModel.stockFilter.collectAsState()
     val catFilter by viewModel.categoryFilter.collectAsState()
 
-    var showStartReceivingDialog by remember { mutableStateOf(false) }
-    var newReceivingName by remember { mutableStateOf("") }
-    var newReceivingWh by remember { mutableStateOf("spodnje") }
-
     val categories = remember(allItems) {
         allItems.map { it.category }.filter { it.isNotBlank() }.distinct().sorted()
     }
-    val totalUnits = remember(allItems) { allItems.sumOf { it.completeSets } }
     val lowCount = remember(allItems) { allItems.count { it.isLowStock } }
+    val incompleteCount = remember(allItems) { allItems.count { it.hasIncomplete } }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 20.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. PASICA PREVZEMNE POŠILJKE
-            item {
-                SkladisceCard(
-                    borderColor = if (activeReceiving != null) SkladisceColors.Success.copy(alpha = 0.6f) else SkladisceColors.Border,
-                    containerColor = if (activeReceiving != null) Color(0xFF0F2924) else SkladisceColors.BgCard
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.LocalShipping,
-                                contentDescription = null,
-                                tint = if (activeReceiving != null) SkladisceColors.Success else SkladisceColors.Primary
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (activeReceiving != null) "Prevzem: ${activeReceiving!!.name}" else "Prevzem pošiljke (tovornjak)",
-                                    color = SkladisceColors.TextMain,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (activeReceiving != null) {
-                                        val cnt = activeReceiving!!.entries.sumOf { it.count }
-                                        "Aktiven • $cnt razloženih škatel"
-                                    } else {
-                                        "Ni aktivne seje razkladanja"
-                                    },
-                                    color = SkladisceColors.TextMuted,
-                                    fontSize = 11.sp
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TextButton(
-                                onClick = { viewModel.openReceivingArchiveModal() },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text("Arhiv", color = SkladisceColors.TextMuted, fontSize = 12.sp, maxLines = 1, softWrap = false)
-                            }
-                            Button(
-                                onClick = {
-                                    if (activeReceiving != null) {
-                                        viewModel.openReceivingBatchModal()
-                                    } else {
-                                        newReceivingName = ""
-                                        showStartReceivingDialog = true
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (activeReceiving != null) SkladisceColors.Success else SkladisceColors.Primary
-                                ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(34.dp)
-                            ) {
-                                Text(
-                                    if (activeReceiving != null) "Pregled" else "Začni prevzem",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. STATISTIKA ZALOGE
+            // 1. ISKALNIK + KAMERA + DODAJ ARTIKEL NA VRHU
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    StatTile("Artiklov", "${allItems.size}", SkladisceColors.Primary, Modifier.weight(1f))
-                    StatTile("Skupaj kos", "$totalUnits", SkladisceColors.Success, Modifier.weight(1f))
-                    StatTile(
-                        "Kritično",
-                        "$lowCount",
-                        if (lowCount > 0) SkladisceColors.Danger else SkladisceColors.TextMuted,
-                        Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // 3. HITRA ORODNA VRSTICA (Quick Bar)
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    QuickActionPill("➕ Nov artikel", SkladisceColors.Primary) {
-                        viewModel.openAddItemModal()
-                    }
-                    QuickActionPill("🔗 Črtne kode", SkladisceColors.Primary) {
-                        viewModel.openPairBarcodeModal()
-                    }
-                    QuickActionPill("📦 Mešane (${mixedBoxes.size})", SkladisceColors.Primary) {
-                        viewModel.openMixedBoxesModal(0)
-                    }
-                    QuickActionPill("🛒 Police & Nabiranje", SkladisceColors.Success) {
-                        viewModel.selectTab(AppTab.REPLENISHMENT)
-                    }
-                    QuickActionPill("📄 Popolni (PDF)", SkladisceColors.TextMain) {
-                        viewModel.exportCompleteSetsPdf()
-                    }
-                    QuickActionPill("⚠️ Nepopolne (PDF)", SkladisceColors.Warning) {
-                        viewModel.exportIncompleteBoxesPdf()
-                    }
-                    QuickActionPill("🔀 Konsolidacija (${scattered.size})", SkladisceColors.Accent) {
-                        viewModel.openConsolidationModal()
-                    }
-                    QuickActionPill("🧾 Izdaja po računu", Color(0xFFFB923C)) {
-                        viewModel.openSampleReceiptDispatch()
-                    }
-                }
-            }
-
-            // 4. FILTRI SKLADIŠČ
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    item {
-                        FilterChip(
-                            selected = whFilter == "all",
-                            onClick = { viewModel.setWarehouseFilter("all") },
-                            label = { Text("Vse lokacije", fontSize = 12.sp) },
-                            colors = chipColors(SkladisceColors.Primary)
-                        )
-                    }
-                    items(warehouses, key = { it.id }) { wh ->
-                        FilterChip(
-                            selected = whFilter == wh.id,
-                            onClick = { viewModel.setWarehouseFilter(wh.id) },
-                            label = { Text(wh.name, fontSize = 12.sp) },
-                            colors = chipColors(warehouseColor(wh.id))
-                        )
-                    }
-                }
-            }
-
-            // 5. ISKALNIK + HITRI SKENER + NIZKA ZALOGA + KATEGORIJE
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { viewModel.setSearchQuery(it) },
-                            placeholder = { Text("Išči šifro (SKU), naziv, regal...", fontSize = 13.sp, color = SkladisceColors.TextDim) },
-                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = SkladisceColors.TextMuted) },
-                            trailingIcon = {
-                                if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                                        Icon(Icons.Default.Close, contentDescription = "Počisti", tint = SkladisceColors.TextMuted)
-                                    }
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { viewModel.setSearchQuery(it) },
+                        placeholder = { Text("Išči šifro, naziv, regal...", fontSize = 13.sp, color = SkladisceColors.TextDim) },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = SkladisceColors.TextMuted) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Počisti", tint = SkladisceColors.TextMuted)
                                 }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = SkladisceColors.BgCard,
-                                unfocusedContainerColor = SkladisceColors.BgCard,
-                                focusedBorderColor = SkladisceColors.Primary,
-                                unfocusedBorderColor = SkladisceColors.Border,
-                                focusedTextColor = SkladisceColors.TextMain,
-                                unfocusedTextColor = SkladisceColors.TextMain
-                            ),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = { viewModel.openQuickScanner(QuickScannerTarget.INVENTORY_SEARCH) },
-                            colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.BgCardElevated),
-                            border = BorderStroke(1.dp, SkladisceColors.Border),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(14.dp),
-                            modifier = Modifier.height(54.dp)
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = SkladisceColors.BgCard,
+                            unfocusedContainerColor = SkladisceColors.BgCard,
+                            focusedBorderColor = SkladisceColors.Primary,
+                            unfocusedBorderColor = SkladisceColors.Border,
+                            focusedTextColor = SkladisceColors.TextMain,
+                            unfocusedTextColor = SkladisceColors.TextMain
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { viewModel.openQuickScanner(QuickScannerTarget.INVENTORY_SEARCH) },
+                        colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.BgCardElevated),
+                        border = BorderStroke(1.dp, SkladisceColors.Border),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.size(52.dp)
+                    ) {
+                        Icon(Icons.Default.CameraAlt, contentDescription = "Skeniraj iskanje", tint = SkladisceColors.Primary)
+                    }
+                    Button(
+                        onClick = { viewModel.openAddItemModal() },
+                        colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Primary),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.size(52.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Nov artikel", tint = Color(0xFF042F2E))
+                    }
+                }
+            }
+
+            // 2. AKTIVNI PREVZEM (Samo če je dejansko zagnan)
+            activeReceiving?.let { session ->
+                item {
+                    SkladisceCard(
+                        borderColor = SkladisceColors.Success.copy(alpha = 0.6f),
+                        containerColor = Color(0xFF0F2924)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { viewModel.openReceivingBatchModal() }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Default.CameraAlt, contentDescription = "Skeniraj iskanje", tint = SkladisceColors.Primary)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.LocalShipping, contentDescription = null, tint = SkladisceColors.Success, modifier = Modifier.size(18.dp))
+                                Column {
+                                    Text(
+                                        "Aktiven prevzem: ${session.name}",
+                                        color = SkladisceColors.TextMain,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text("${session.totalBoxes} razloženih škatel", color = SkladisceColors.Success, fontSize = 11.sp)
+                                }
+                            }
+                            Text("Pregled →", color = SkladisceColors.Success, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // 3. FILTRI SKLADIŠČ + STANJ + KATEGORIJ
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = whFilter == "all",
+                                onClick = { viewModel.setWarehouseFilter("all") },
+                                label = { Text("Vsa skladišča", fontSize = 12.sp) },
+                                colors = chipColors(SkladisceColors.Primary)
+                            )
+                        }
+                        items(warehouses, key = { it.id }) { wh ->
+                            FilterChip(
+                                selected = whFilter == wh.id,
+                                onClick = { viewModel.setWarehouseFilter(wh.id) },
+                                label = { Text(wh.name, fontSize = 12.sp) },
+                                colors = chipColors(warehouseColor(wh.id))
+                            )
                         }
                     }
 
@@ -317,6 +215,14 @@ fun InventoryScreen(viewModel: MainViewModel) {
                             label = { Text("Nizka zaloga ($lowCount)", fontSize = 12.sp) },
                             colors = chipColors(SkladisceColors.Danger)
                         )
+                        if (incompleteCount > 0) {
+                            FilterChip(
+                                selected = stockFilter == "incomplete",
+                                onClick = { viewModel.setStockFilter(if (stockFilter == "incomplete") "all" else "incomplete") },
+                                label = { Text("Nepopolne ($incompleteCount)", fontSize = 12.sp) },
+                                colors = chipColors(SkladisceColors.Warning)
+                            )
+                        }
                         categories.forEach { cat ->
                             FilterChip(
                                 selected = catFilter == cat,
@@ -329,7 +235,7 @@ fun InventoryScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // 6. SEZNAM ARTIKLOV
+            // 4. SEZNAM ARTIKLOV
             if (filteredItems.isEmpty()) {
                 item {
                     SkladisceCard(modifier = Modifier.fillMaxWidth()) {
@@ -358,47 +264,6 @@ fun InventoryScreen(viewModel: MainViewModel) {
                 }
             }
         }
-    }
-
-    if (showStartReceivingDialog) {
-        AlertDialog(
-            onDismissRequest = { showStartReceivingDialog = false },
-            containerColor = SkladisceColors.BgCard,
-            title = { Text("Začni nov prevzem tovornjaka", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = newReceivingName,
-                        onValueChange = { newReceivingName = it },
-                        label = { Text("Naziv pošiljke (opcijsko)") },
-                        placeholder = { Text("npr. Jutranji tovornjak Poljska") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text("Ciljno skladišče prevzema:", color = SkladisceColors.TextMuted, fontSize = 12.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("all" to "Vsa", "spodnje" to "Pohištvo", "zgornje" to "Soft").forEach { (id, lbl) ->
-                            FilterChip(
-                                selected = newReceivingWh == id,
-                                onClick = { newReceivingWh = id },
-                                label = { Text(lbl, fontSize = 12.sp) }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    showStartReceivingDialog = false
-                    viewModel.startReceivingSession(newReceivingName, newReceivingWh)
-                }) {
-                    Text("Zaženi prevzem")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showStartReceivingDialog = false }) { Text("Prekliči") }
-            }
-        )
     }
 }
 
@@ -579,27 +444,6 @@ private fun InventoryArticleCard(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun QuickActionPill(
-    label: String,
-    accent: Color,
-    onClick: () -> Unit
-) {
-    SkladisceCard(
-        borderColor = accent.copy(alpha = 0.45f),
-        containerColor = SkladisceColors.BgCardElevated,
-        modifier = Modifier.clickable { onClick() }
-    ) {
-        Text(
-            text = label,
-            color = accent,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-        )
     }
 }
 

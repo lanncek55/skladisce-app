@@ -15,9 +15,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import si.skladisce.app.BuildConfig
 import si.skladisce.app.SkladisceApplication
 import si.skladisce.app.ble.BleSyncEvent
@@ -30,14 +32,25 @@ import si.skladisce.app.data.db.ArticleBarcodeEntity
 import si.skladisce.app.data.db.MovementLogEntity
 import si.skladisce.app.data.db.ReplenishmentEntity
 import si.skladisce.app.data.db.WarehouseEntity
+import si.skladisce.app.data.model.AuditBoxChoicePrompt
+import si.skladisce.app.data.model.AuditDiffSummary
 import si.skladisce.app.data.model.AuditEntry
+import si.skladisce.app.data.model.AuditFinishShelfPrompt
+import si.skladisce.app.data.model.AuditScanAction
+import si.skladisce.app.data.model.AuditScanOutcome
+import si.skladisce.app.data.model.AuditSessionLogic
+import si.skladisce.app.data.model.AuditWrongShelfPrompt
 import si.skladisce.app.data.model.DispatchBoxPick
 import si.skladisce.app.data.model.DispatchItemState
 import si.skladisce.app.data.model.InventoryItem
 import si.skladisce.app.data.model.MixedBoxItem
 import si.skladisce.app.data.model.MixedBoxWithItems
+import si.skladisce.app.data.model.MoveStep
+import si.skladisce.app.data.model.MoveWorkflowLogic
+import si.skladisce.app.data.model.MoveWorkflowState
 import si.skladisce.app.data.model.ReceivingSessionModel
 import si.skladisce.app.data.model.ScatteredItem
+import si.skladisce.app.data.model.ShelfAuditSummary
 import si.skladisce.app.data.model.ShelfLocEntry
 import si.skladisce.app.data.model.WarehouseBusinessLogic
 import si.skladisce.app.export.PdfReportGenerator
@@ -53,12 +66,34 @@ import kotlin.math.max
 import kotlin.random.Random
 
 enum class AppTab(val label: String) {
+    HOME("Domov"),
     INVENTORY("Zaloga"),
-    REPLENISHMENT("Police"),
-    SCANNER("Škatle"),
+    SCANNER("Kamera"),
     AUDIT("Inventura"),
+    REPLENISHMENT("Police"),
     HISTORY("Premiki"),
     SETTINGS("Nastavitve")
+}
+
+enum class ScannerMode(val label: String) {
+    LOOKUP("Pregled"),
+    RECEIVE("Prevzem"),
+    MOVE("Premik"),
+    AUDIT("Popis"),
+    RECEIPT("Račun")
+}
+
+sealed class LookupResultState {
+    data class ItemFound(
+        val item: InventoryItem,
+        val scannedBoxNum: Int? = null,
+        val barcode: String = ""
+    ) : LookupResultState()
+
+    data class ShelfFound(
+        val shelfCode: String,
+        val displayName: String
+    ) : LookupResultState()
 }
 
 enum class QuickScannerTarget {
@@ -161,8 +196,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val cloudStatus: StateFlow<CloudSyncStatus> = cloud.status
 
     // Navigacija in sporočila
-    private val _currentTab = MutableStateFlow(AppTab.INVENTORY)
+    private val _startScreen = MutableStateFlow(repo.prefs.startScreen)
+    val startScreen: StateFlow<String> = _startScreen.asStateFlow()
+
+    private val _currentTab = MutableStateFlow(
+        if (repo.prefs.startScreen == "scanner") AppTab.SCANNER else AppTab.HOME
+    )
     val currentTab: StateFlow<AppTab> = _currentTab.asStateFlow()
+
+    private val _scannerMode = MutableStateFlow(ScannerMode.LOOKUP)
+    val scannerMode: StateFlow<ScannerMode> = _scannerMode.asStateFlow()
+
+    private val _lookupResult = MutableStateFlow<LookupResultState?>(null)
+    val lookupResult: StateFlow<LookupResultState?> = _lookupResult.asStateFlow()
+
+    private val _moveWorkflow = MutableStateFlow(MoveWorkflowState())
+    val moveWorkflow: StateFlow<MoveWorkflowState> = _moveWorkflow.asStateFlow()
+
+    private val _showStartReceivingDialog = MutableStateFlow(false)
+    val showStartReceivingDialog: StateFlow<Boolean> = _showStartReceivingDialog.asStateFlow()
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -174,7 +226,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _warehouseFilter = MutableStateFlow("all")
     val warehouseFilter: StateFlow<String> = _warehouseFilter.asStateFlow()
 
-    private val _stockFilter = MutableStateFlow("all") // "all" ali "low"
+    private val _stockFilter = MutableStateFlow("all") // "all", "low", "incomplete"
     val stockFilter: StateFlow<String> = _stockFilter.asStateFlow()
 
     private val _categoryFilter = MutableStateFlow("all")
@@ -201,7 +253,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "spodnje" -> item.spodnjeQuantity > 0 || item.primaryWarehouse == "spodnje" || item.categoryType == "furniture"
                 else -> item.breakdown.any { b -> b.locations.any { it.warehouse == wh && it.count > 0 } } || item.primaryWarehouse == wh
             }
-            val matchStock = (stockF != "low") || item.isLowStock
+            val matchStock = when (stockF) {
+                "low" -> item.isLowStock
+                "incomplete" -> item.hasIncomplete
+                else -> true
+            }
             val matchCat = (cat == "all") || item.category.equals(cat, ignoreCase = true)
             val matchQuery = if (query.isEmpty()) true else {
                 item.sku.lowercase().contains(query) ||
@@ -253,7 +309,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _repListWarehouseFilter = MutableStateFlow("all")
     val repListWarehouseFilter: StateFlow<String> = _repListWarehouseFilter.asStateFlow()
 
-    // Inventura
+    // Inventura (voden, vztrajen popis z razveljavitvijo in predogledom razlik)
     private val _auditShelfFilter = MutableStateFlow("all")
     val auditShelfFilter: StateFlow<String> = _auditShelfFilter.asStateFlow()
 
@@ -265,6 +321,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _auditScanInput = MutableStateFlow("")
     val auditScanInput: StateFlow<String> = _auditScanInput.asStateFlow()
+
+    private val _auditCompletedShelves = MutableStateFlow<Set<String>>(emptySet())
+    val auditCompletedShelves: StateFlow<Set<String>> = _auditCompletedShelves.asStateFlow()
+
+    private val _auditUndoStack = MutableStateFlow<List<AuditScanAction>>(emptyList())
+    val auditUndoStack: StateFlow<List<AuditScanAction>> = _auditUndoStack.asStateFlow()
+
+    private val _auditLastFeedback = MutableStateFlow<AuditScanAction?>(null)
+    val auditLastFeedback: StateFlow<AuditScanAction?> = _auditLastFeedback.asStateFlow()
+
+    private val _auditWrongShelfPrompt = MutableStateFlow<AuditWrongShelfPrompt?>(null)
+    val auditWrongShelfPrompt: StateFlow<AuditWrongShelfPrompt?> = _auditWrongShelfPrompt.asStateFlow()
+
+    private val _auditBoxChoicePrompt = MutableStateFlow<AuditBoxChoicePrompt?>(null)
+    val auditBoxChoicePrompt: StateFlow<AuditBoxChoicePrompt?> = _auditBoxChoicePrompt.asStateFlow()
+
+    private val _auditFinishShelfPrompt = MutableStateFlow<AuditFinishShelfPrompt?>(null)
+    val auditFinishShelfPrompt: StateFlow<AuditFinishShelfPrompt?> = _auditFinishShelfPrompt.asStateFlow()
+
+    private val _auditConfirmApplyOpen = MutableStateFlow(false)
+    val auditConfirmApplyOpen: StateFlow<Boolean> = _auditConfirmApplyOpen.asStateFlow()
+
+    private val _auditConfirmResetOpen = MutableStateFlow(false)
+    val auditConfirmResetOpen: StateFlow<Boolean> = _auditConfirmResetOpen.asStateFlow()
+
+    val auditShelfSummaries: StateFlow<List<ShelfAuditSummary>> = combine(
+        _auditEntries,
+        _auditCompletedShelves
+    ) { entries, completed ->
+        AuditSessionLogic.computeShelfSummaries(entries, completed)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val auditDiffSummary: StateFlow<AuditDiffSummary> = combine(_auditEntries) { (entries) ->
+        AuditSessionLogic.computeDiffSummary(entries)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        AuditDiffSummary(emptyList(), 0, 0, hasLargeDiff = false, uncountedCount = 0)
+    )
+
+    private var auditDraftRestored: Boolean = false
 
     // Modalna okna
     private val _addEditModal = MutableStateFlow<AddEditModalRequest?>(null)
@@ -347,15 +444,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Samodejno osveži seznam inventure, ko se inventura še ni napolnjena ali ko se baza sprazni ob daljinskem izbrisu
+        // Samodejno osveži seznam inventure in varno obnovi shranjen osnutek popisa
         viewModelScope.launch {
             allItems.collectLatest { items ->
                 if (items.isEmpty()) {
+                    auditDraftRestored = true
                     if (_auditEntries.value.isNotEmpty()) {
                         _auditEntries.value = emptyList()
                     }
-                } else if (_auditEntries.value.isEmpty()) {
-                    rebuildAuditSession(items)
+                    _lookupResult.value = null
+                } else {
+                    val draftToLoad = if (!auditDraftRestored) repo.prefs.auditDraftJson else null
+                    val (merged, meta) = AuditSessionLogic.mergeEntriesWithInventory(
+                        items = items,
+                        existingEntries = _auditEntries.value,
+                        draftJson = draftToLoad
+                    )
+                    _auditEntries.value = merged
+                    if (!auditDraftRestored) {
+                        auditDraftRestored = true
+                        if (!draftToLoad.isNullOrBlank()) {
+                            if (meta.activeShelf != "all") _auditShelfFilter.value = meta.activeShelf
+                            if (meta.completedShelves.isNotEmpty()) _auditCompletedShelves.value = meta.completedShelves
+                        }
+                    }
+                    val curLookup = _lookupResult.value
+                    if (curLookup is LookupResultState.ItemFound) {
+                        val refreshed = items.firstOrNull { it.sku == curLookup.item.sku }
+                        if (refreshed != null) {
+                            _lookupResult.value = curLookup.copy(item = refreshed)
+                        }
+                    }
                 }
             }
         }
@@ -494,10 +613,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: AppTab) {
+        _quickScannerTarget.value = QuickScannerTarget.NONE
+        if (tab != AppTab.SCANNER) {
+            _pendingPairBarcode.value = null
+        }
         _currentTab.value = tab
-        if (tab == AppTab.AUDIT && _auditEntries.value.isEmpty()) {
+        if (tab == AppTab.AUDIT && _auditEntries.value.isEmpty() && allItems.value.isNotEmpty()) {
             rebuildAuditSession(allItems.value)
         }
+    }
+
+    fun setStartScreen(mode: String) {
+        val clean = if (mode == "scanner") "scanner" else "home"
+        repo.prefs.startScreen = clean
+        _startScreen.value = clean
+        showMessage(
+            if (clean == "scanner") "Ob zagonu se bo odprla Kamera." else "Ob zagonu se bo odprl zaslon Domov."
+        )
+    }
+
+    fun setScannerMode(mode: ScannerMode) {
+        _scannerMode.value = mode
+        _pendingPairBarcode.value = null
+        _currentScanResult.value = null
+        _lookupResult.value = null
+        lastDetectedBoxKey = ""
+        lastDetectedElapsedMs = 0L
+        if (mode == ScannerMode.AUDIT && _auditEntries.value.isEmpty() && allItems.value.isNotEmpty()) {
+            rebuildAuditSession(allItems.value)
+        }
+    }
+
+    fun openScanner(mode: ScannerMode = ScannerMode.LOOKUP, shelfCode: String? = null) {
+        setScannerMode(mode)
+        if (!shelfCode.isNullOrBlank()) {
+            val clean = MoveWorkflowLogic.normalizeShelfCode(shelfCode)
+            if (mode == ScannerMode.RECEIVE) {
+                _activeShelfCode.value = clean
+                repo.prefs.lastUsedShelf = clean
+            } else if (mode == ScannerMode.AUDIT) {
+                setAuditShelfFilter(clean)
+            } else if (mode == ScannerMode.MOVE) {
+                _moveWorkflow.value = MoveWorkflowLogic.onShelfScanned(MoveWorkflowState(), clean)
+            }
+        }
+        selectTab(AppTab.SCANNER)
+    }
+
+    fun clearLookupResult() {
+        _lookupResult.value = null
+        lastDetectedBoxKey = ""
+        lastDetectedElapsedMs = 0L
+    }
+
+    fun openStartReceivingDialog() { _showStartReceivingDialog.value = true }
+    fun closeStartReceivingDialog() { _showStartReceivingDialog.value = false }
+
+    fun openInventoryWithFilter(stockFilter: String = "all", query: String = "") {
+        _stockFilter.value = stockFilter
+        _warehouseFilter.value = "all"
+        _categoryFilter.value = "all"
+        _searchQuery.value = query
+        selectTab(AppTab.INVENTORY)
     }
 
     fun showMessage(msg: String) {
@@ -698,7 +875,115 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onScannerEvent(event: ScanEvent) {
         if (_currentTab.value != AppTab.SCANNER) return
-        if (_currentScanResult.value != null) return // Ko je kartica potrditve odprta, počakamo na delavca
+
+        when (_scannerMode.value) {
+            ScannerMode.LOOKUP -> handleLookupScanEvent(event)
+            ScannerMode.RECEIVE -> handleReceiveScanEvent(event)
+            ScannerMode.MOVE -> handleMoveScanEvent(event)
+            ScannerMode.AUDIT -> handleAuditScanEvent(event)
+            ScannerMode.RECEIPT -> {
+                // V načinu Račun se slikanje sproži s sprožilcem za HD/OCR ali iz galerije.
+                if (event is ScanEvent.MixedBox) {
+                    feedback.playSuccessBeep()
+                    openMixedBoxesModal(tabIndex = 0)
+                }
+            }
+        }
+    }
+
+    private fun handleLookupScanEvent(event: ScanEvent) {
+        if (_currentScanResult.value != null || _lookupResult.value != null) return
+
+        when (event) {
+            is ScanEvent.ShelfQr -> {
+                val now = SystemClock.elapsedRealtime()
+                if (event.info.code == lastShelfScannedCode && now - lastShelfScannedElapsedMs < 2000L) return
+                lastShelfScannedCode = event.info.code
+                lastShelfScannedElapsedMs = now
+                feedback.playShelfChime()
+                feedback.vibrateShort()
+                _lookupResult.value = LookupResultState.ShelfFound(event.info.code, event.info.displayName)
+            }
+            is ScanEvent.MixedBox -> {
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+                openMixedBoxesModal(tabIndex = 0)
+                showMessage("Zaznana mešana škatla #${event.boxId}")
+            }
+            is ScanEvent.ProductBarcode -> {
+                val now = SystemClock.elapsedRealtime()
+                val key = "lk_${event.value}"
+                if (key == lastDetectedBoxKey && now - lastDetectedElapsedMs < 1200L) return
+                lastDetectedBoxKey = key
+                lastDetectedElapsedMs = now
+
+                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(event.value)
+                val existing = allItems.value.firstOrNull { it.sku == resolvedSku }
+                if (mappedBox == null && existing == null) {
+                    if (_pendingPairBarcode.value != event.value) {
+                        _pendingPairBarcode.value = event.value
+                        feedback.playShelfChime()
+                        feedback.vibrateShort()
+                    }
+                    return
+                }
+                _pendingPairBarcode.value = null
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+                if (existing != null) {
+                    _lookupResult.value = LookupResultState.ItemFound(existing, mappedBox, event.value)
+                }
+            }
+            is ScanEvent.BoxOcr -> {
+                val now = SystemClock.elapsedRealtime()
+                val key = "lk_${event.result.bestSku}_b${event.result.boxCurrent}"
+                if (key == lastDetectedBoxKey && now - lastDetectedElapsedMs < 1200L) return
+                lastDetectedBoxKey = key
+                lastDetectedElapsedMs = now
+
+                val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
+                val existing = allItems.value.firstOrNull { it.sku == event.result.bestSku }
+                    ?: event.result.secondarySku.takeIf { it.isNotBlank() }?.let { sec ->
+                        allItems.value.firstOrNull { it.sku == sec }
+                    }
+
+                if (existing != null) {
+                    _pendingPairBarcode.value = null
+                    feedback.playSuccessBeep()
+                    feedback.vibrateSuccess()
+                    if (pendingBc != null) {
+                        viewModelScope.launch {
+                            runCatching {
+                                repo.pairBarcode(pendingBc, existing.sku, event.result.boxCurrent)
+                                showMessage("🔗 Črtna koda $pendingBc povezana z ${existing.name} (Šk. ${event.result.boxCurrent}/${existing.boxTotal}).")
+                            }
+                        }
+                    }
+                    _lookupResult.value = LookupResultState.ItemFound(
+                        item = existing,
+                        scannedBoxNum = event.result.boxCurrent,
+                        barcode = pendingBc ?: event.result.barcode
+                    )
+                } else {
+                    feedback.playSuccessBeep()
+                    feedback.vibrateSuccess()
+                    if (pendingBc != null) {
+                        _pendingPairBarcode.value = null
+                        openScanResultCard(
+                            res = event.result.copy(barcode = pendingBc),
+                            latencyMs = event.elapsedMs,
+                            autoPairPendingBarcode = pendingBc
+                        )
+                    } else {
+                        openScanResultCard(event.result, event.elapsedMs)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleReceiveScanEvent(event: ScanEvent) {
+        if (_currentScanResult.value != null) return
 
         when (event) {
             is ScanEvent.ShelfQr -> {
@@ -726,7 +1011,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val directExisting = allItems.value.firstOrNull { it.sku == event.value }
 
                 if (mappedBox == null && directExisting == null) {
-                    // Neznana črtna koda -> ne blokiramo dela s pojavnim oknom! Kamera ostane odprta.
                     if (_pendingPairBarcode.value != event.value) {
                         _pendingPairBarcode.value = event.value
                         feedback.playShelfChime()
@@ -777,18 +1061,297 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun handleMoveScanEvent(event: ScanEvent) {
+        val state = _moveWorkflow.value
+        if (state.step == MoveStep.CONFIRM) return
+
+        when (event) {
+            is ScanEvent.ShelfQr -> {
+                val now = SystemClock.elapsedRealtime()
+                if (event.info.code == lastShelfScannedCode && now - lastShelfScannedElapsedMs < 1800L) return
+                lastShelfScannedCode = event.info.code
+                lastShelfScannedElapsedMs = now
+                val next = MoveWorkflowLogic.onShelfScanned(state, event.info.code)
+                _moveWorkflow.value = next
+                if (next.errorHint != null) {
+                    feedback.playWarningTone()
+                    feedback.vibrateWarning()
+                } else {
+                    feedback.playShelfChime()
+                    feedback.vibrateShort()
+                }
+            }
+            is ScanEvent.MixedBox -> {
+                feedback.playWarningTone()
+                showMessage("Mešane škatle premakni v meniju Več → Mešane škatle.")
+            }
+            is ScanEvent.ProductBarcode -> {
+                val now = SystemClock.elapsedRealtime()
+                val key = "mv_${event.value}"
+                if (key == lastDetectedBoxKey && now - lastDetectedElapsedMs < 1400L) return
+                lastDetectedBoxKey = key
+                lastDetectedElapsedMs = now
+
+                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(event.value)
+                val existing = allItems.value.firstOrNull { it.sku == resolvedSku }
+                if (mappedBox == null && existing == null) {
+                    if (state.step == MoveStep.SCAN_ITEM) {
+                        if (_pendingPairBarcode.value != event.value) {
+                            _pendingPairBarcode.value = event.value
+                            feedback.playShelfChime()
+                            feedback.vibrateShort()
+                        }
+                    } else {
+                        val next = MoveWorkflowLogic.onItemScanned(state, null, null, event.value)
+                        _moveWorkflow.value = next
+                        feedback.playWarningTone()
+                        feedback.vibrateWarning()
+                    }
+                    return
+                }
+                _pendingPairBarcode.value = null
+                val next = MoveWorkflowLogic.onItemScanned(state, existing, mappedBox, event.value)
+                _moveWorkflow.value = next
+                if (next.errorHint != null) {
+                    feedback.playWarningTone()
+                    feedback.vibrateWarning()
+                } else {
+                    feedback.playSuccessBeep()
+                    feedback.vibrateSuccess()
+                }
+            }
+            is ScanEvent.BoxOcr -> {
+                val now = SystemClock.elapsedRealtime()
+                val key = "mv_${event.result.bestSku}_b${event.result.boxCurrent}"
+                if (key == lastDetectedBoxKey && now - lastDetectedElapsedMs < 1400L) return
+                lastDetectedBoxKey = key
+                lastDetectedElapsedMs = now
+
+                val existing = allItems.value.firstOrNull { it.sku == event.result.bestSku }
+                    ?: event.result.secondarySku.takeIf { it.isNotBlank() }?.let { sec ->
+                        allItems.value.firstOrNull { it.sku == sec }
+                    }
+                val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
+                if (pendingBc != null && existing != null && state.step == MoveStep.SCAN_ITEM) {
+                    _pendingPairBarcode.value = null
+                    viewModelScope.launch {
+                        runCatching {
+                            repo.pairBarcode(pendingBc, existing.sku, event.result.boxCurrent)
+                            showMessage("🔗 Koda $pendingBc povezana z ${existing.name}.")
+                        }
+                    }
+                }
+                val next = MoveWorkflowLogic.onItemScanned(
+                    state = state,
+                    item = existing,
+                    explicitBoxNum = event.result.boxCurrent,
+                    rawCode = event.result.bestSku
+                )
+                _moveWorkflow.value = next
+                if (next.errorHint != null) {
+                    feedback.playWarningTone()
+                    feedback.vibrateWarning()
+                } else {
+                    feedback.playSuccessBeep()
+                    feedback.vibrateSuccess()
+                }
+            }
+        }
+    }
+
+    private fun handleAuditScanEvent(event: ScanEvent) {
+        if (_auditWrongShelfPrompt.value != null ||
+            _auditBoxChoicePrompt.value != null ||
+            _auditFinishShelfPrompt.value != null ||
+            _auditConfirmApplyOpen.value ||
+            _auditConfirmResetOpen.value
+        ) return
+
+        val cooldownMs = if (_isAutoScanEnabled.value) 2000L else 850L
+        when (event) {
+            is ScanEvent.ShelfQr -> {
+                val now = SystemClock.elapsedRealtime()
+                if (event.info.code == lastShelfScannedCode && now - lastShelfScannedElapsedMs < 2000L) return
+                lastShelfScannedCode = event.info.code
+                lastShelfScannedElapsedMs = now
+                setAuditShelfFilter(event.info.code)
+                feedback.playShelfChime()
+                feedback.vibrateShort()
+                showMessage("Polica zaklenjena za popis: ${event.info.code}")
+            }
+            is ScanEvent.MixedBox -> {
+                feedback.playSuccessBeep()
+                openMixedBoxesModal(tabIndex = 0)
+            }
+            is ScanEvent.ProductBarcode -> {
+                val now = SystemClock.elapsedRealtime()
+                val key = "au_${event.value}"
+                if (key == lastDetectedBoxKey && now - lastDetectedElapsedMs < cooldownMs) return
+                lastDetectedBoxKey = key
+                lastDetectedElapsedMs = now
+
+                val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(event.value)
+                val existing = allItems.value.firstOrNull { it.sku == resolvedSku }
+                if (mappedBox == null && existing == null) {
+                    if (_pendingPairBarcode.value != event.value) {
+                        _pendingPairBarcode.value = event.value
+                        feedback.playShelfChime()
+                        feedback.vibrateShort()
+                    }
+                    return
+                }
+                _pendingPairBarcode.value = null
+                handleAuditScannedItem(resolvedSku, mappedBox)
+            }
+            is ScanEvent.BoxOcr -> {
+                val now = SystemClock.elapsedRealtime()
+                val key = "au_${event.result.bestSku}_b${event.result.boxCurrent}"
+                if (key == lastDetectedBoxKey && now - lastDetectedElapsedMs < cooldownMs) return
+                lastDetectedBoxKey = key
+                lastDetectedElapsedMs = now
+
+                val existing = allItems.value.firstOrNull { it.sku == event.result.bestSku }
+                    ?: event.result.secondarySku.takeIf { it.isNotBlank() }?.let { sec ->
+                        allItems.value.firstOrNull { it.sku == sec }
+                    }
+                val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
+                if (pendingBc != null && existing != null) {
+                    _pendingPairBarcode.value = null
+                    viewModelScope.launch {
+                        runCatching {
+                            repo.pairBarcode(pendingBc, existing.sku, event.result.boxCurrent)
+                            showMessage("🔗 Koda $pendingBc povezana z ${existing.name}.")
+                        }
+                    }
+                }
+                handleAuditScannedItem(existing?.sku ?: event.result.bestSku, event.result.boxCurrent)
+            }
+        }
+    }
+
+    // --- 3-KORAČNI PREMIK S KAMERO ---
+    fun moveSetManualShelf(codeRaw: String) {
+        val clean = codeRaw.trim()
+        if (clean.isEmpty()) return
+        val next = MoveWorkflowLogic.onShelfScanned(_moveWorkflow.value, clean)
+        _moveWorkflow.value = next
+        if (next.errorHint != null) {
+            feedback.playWarningTone()
+            feedback.vibrateWarning()
+        } else {
+            feedback.playShelfChime()
+            feedback.vibrateShort()
+        }
+    }
+
+    fun moveSelectItemDirectly(skuOrCode: String, boxNum: Int? = null) {
+        val clean = skuOrCode.trim()
+        if (clean.isEmpty()) return
+        val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
+        val item = allItems.value.firstOrNull { it.sku == resolvedSku }
+        val next = MoveWorkflowLogic.onItemScanned(
+            state = _moveWorkflow.value,
+            item = item,
+            explicitBoxNum = boxNum ?: mappedBox,
+            rawCode = clean
+        )
+        _moveWorkflow.value = next
+        if (next.errorHint != null) {
+            feedback.playWarningTone()
+            feedback.vibrateWarning()
+        } else {
+            feedback.playSuccessBeep()
+            feedback.vibrateSuccess()
+        }
+    }
+
+    fun moveSelectBox(boxNum: Int) {
+        _moveWorkflow.value = MoveWorkflowLogic.selectBox(_moveWorkflow.value, boxNum)
+    }
+
+    fun moveSetQuantity(qty: Int) {
+        _moveWorkflow.value = MoveWorkflowLogic.setQuantity(_moveWorkflow.value, qty)
+    }
+
+    fun moveStepBack() {
+        _moveWorkflow.value = MoveWorkflowLogic.stepBack(_moveWorkflow.value)
+    }
+
+    fun moveReset(keepLastSource: Boolean = false) {
+        _moveWorkflow.value = MoveWorkflowLogic.reset(_moveWorkflow.value, keepLastSource)
+    }
+
+    fun moveUseLastSourceShelf() {
+        val last = _moveWorkflow.value.lastSourceShelf
+        if (last.isNotBlank()) {
+            moveSetManualShelf(last)
+        }
+    }
+
+    fun executeMoveWorkflow() {
+        val state = _moveWorkflow.value
+        if (state.step != MoveStep.CONFIRM) return
+        viewModelScope.launch {
+            runCatching {
+                repo.moveStock(
+                    sku = state.sku,
+                    boxNum = state.boxNum,
+                    fromShelf = state.sourceShelf,
+                    toShelf = state.targetShelf,
+                    amount = state.quantity,
+                    note = "Hitri QR premik s kamero"
+                )
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+                val msg = "Premaknjeno ${state.quantity}x ${state.itemName}: ${state.sourceShelf} ➔ ${state.targetShelf}"
+                _moveWorkflow.value = MoveWorkflowLogic.reset(state, keepLastSource = true)
+                showMessage(msg)
+            }.onFailure { err ->
+                feedback.playWarningTone()
+                showMessage(err.message ?: "Napaka pri premiku")
+            }
+        }
+    }
+
     fun manualLookupSku(skuRaw: String) {
         val clean = skuRaw.trim()
         if (clean.isEmpty()) return
+        if (WarehouseOcrParser.isShelfQRCode(clean)) {
+            val info = WarehouseOcrParser.parseShelfQR(clean)
+            when (_scannerMode.value) {
+                ScannerMode.LOOKUP -> _lookupResult.value = LookupResultState.ShelfFound(info.code, info.displayName)
+                ScannerMode.RECEIVE -> setManualActiveShelf(info.code)
+                ScannerMode.MOVE -> moveSetManualShelf(info.code)
+                ScannerMode.AUDIT -> setAuditShelfFilter(info.code)
+                ScannerMode.RECEIPT -> Unit
+            }
+            return
+        }
         val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
-        val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() && it != clean }
+        when (_scannerMode.value) {
+            ScannerMode.LOOKUP -> {
+                val item = allItems.value.firstOrNull { it.sku == resolvedSku }
+                if (item != null) {
+                    _lookupResult.value = LookupResultState.ItemFound(item, mappedBox, if (mappedBox != null) clean else "")
+                } else {
+                    manualOpenScanCard(clean, resolvedSku, mappedBox)
+                }
+            }
+            ScannerMode.MOVE -> moveSelectItemDirectly(clean, mappedBox)
+            ScannerMode.AUDIT -> handleAuditScannedItem(resolvedSku, mappedBox)
+            else -> manualOpenScanCard(clean, resolvedSku, mappedBox)
+        }
+    }
+
+    private fun manualOpenScanCard(rawClean: String, resolvedSku: String, mappedBox: Int?) {
+        val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() && it != rawClean }
         if (pendingBc != null) {
             _pendingPairBarcode.value = null
         }
         openScanResultCard(
             res = WarehouseScanResult(
                 primarySku = resolvedSku,
-                barcode = pendingBc ?: (if (mappedBox != null) clean else ""),
+                barcode = pendingBc ?: (if (mappedBox != null) rawClean else ""),
                 name = "",
                 boxCurrent = mappedBox ?: 1,
                 boxTotal = 1,
@@ -987,14 +1550,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onHardwareVolumeKey(isUp: Boolean): Boolean {
-        if (_currentTab.value != AppTab.SCANNER || _currentScanResult.value == null) return false
-        if (isUp) {
-            executeScannerStockChange(isReceive = true)
-        } else {
-            clearScanResult()
-            showMessage("Zaznava zavržena.")
+        if (_currentTab.value != AppTab.SCANNER) return false
+        if (_currentScanResult.value != null) {
+            if (isUp) {
+                executeScannerStockChange(isReceive = true)
+            } else {
+                clearScanResult()
+                showMessage("Zaznava zavržena.")
+            }
+            return true
         }
-        return true
+        if (_scannerMode.value == ScannerMode.MOVE && _moveWorkflow.value.step == MoveStep.CONFIRM) {
+            if (isUp) executeMoveWorkflow() else moveStepBack()
+            return true
+        }
+        return false
     }
 
     fun processBitmapForScanner(bitmap: Bitmap, isReceipt: Boolean = false) {
@@ -1014,18 +1584,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     openReceiptDispatch(receiptRes)
                 }
                 boxRes != null -> {
-                    feedback.playSuccessBeep()
-                    feedback.vibrateSuccess()
-                    val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
-                    if (pendingBc != null) {
-                        _pendingPairBarcode.value = null
-                        openScanResultCard(
-                            res = boxRes.copy(barcode = pendingBc),
-                            latencyMs = elapsed,
-                            autoPairPendingBarcode = pendingBc
-                        )
-                    } else {
-                        openScanResultCard(boxRes, elapsed)
+                    when (_scannerMode.value) {
+                        ScannerMode.MOVE -> {
+                            val existing = allItems.value.firstOrNull { it.sku == boxRes.bestSku }
+                            val next = MoveWorkflowLogic.onItemScanned(
+                                _moveWorkflow.value,
+                                existing,
+                                boxRes.boxCurrent,
+                                boxRes.bestSku
+                            )
+                            _moveWorkflow.value = next
+                            if (next.errorHint != null) feedback.playWarningTone() else feedback.playSuccessBeep()
+                        }
+                        ScannerMode.AUDIT -> {
+                            handleAuditScannedItem(boxRes.bestSku, boxRes.boxCurrent)
+                        }
+                        ScannerMode.LOOKUP -> {
+                            val existing = allItems.value.firstOrNull { it.sku == boxRes.bestSku }
+                            feedback.playSuccessBeep()
+                            feedback.vibrateSuccess()
+                            if (existing != null) {
+                                _lookupResult.value = LookupResultState.ItemFound(existing, boxRes.boxCurrent, boxRes.barcode)
+                            } else {
+                                openScanResultCard(boxRes, elapsed)
+                            }
+                        }
+                        else -> {
+                            feedback.playSuccessBeep()
+                            feedback.vibrateSuccess()
+                            val pendingBc = _pendingPairBarcode.value?.trim()?.takeIf { it.isNotEmpty() }
+                            if (pendingBc != null) {
+                                _pendingPairBarcode.value = null
+                                openScanResultCard(
+                                    res = boxRes.copy(barcode = pendingBc),
+                                    latencyMs = elapsed,
+                                    autoPairPendingBarcode = pendingBc
+                                )
+                            } else {
+                                openScanResultCard(boxRes, elapsed)
+                            }
+                        }
                     }
                 }
                 else -> showMessage("Na sliki ni bilo zaznane veljavne etikete ali računa.")
@@ -1238,82 +1836,282 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- INVENTURA ---
-    fun setAuditShelfFilter(shelf: String) { _auditShelfFilter.value = shelf }
+    private fun persistAuditDraft() {
+        repo.prefs.auditDraftJson = AuditSessionLogic.encodeDraftJson(
+            entries = _auditEntries.value,
+            activeShelf = _auditShelfFilter.value,
+            completedShelves = _auditCompletedShelves.value
+        )
+    }
+
+    fun setAuditShelfFilter(shelf: String) {
+        _auditShelfFilter.value = shelf
+        persistAuditDraft()
+    }
+
     fun setAuditItemFilter(f: String) { _auditItemFilter.value = f }
     fun setAuditScanInput(s: String) { _auditScanInput.value = s }
 
-    fun resetAuditSession() {
+    fun requestResetAuditSession() {
+        _auditConfirmResetOpen.value = true
+    }
+
+    fun dismissResetAuditSession() {
+        _auditConfirmResetOpen.value = false
+    }
+
+    fun confirmResetAuditSession() {
+        _auditConfirmResetOpen.value = false
+        _auditCompletedShelves.value = emptySet()
+        _auditUndoStack.value = emptyList()
+        _auditLastFeedback.value = null
+        _auditWrongShelfPrompt.value = null
+        _auditBoxChoicePrompt.value = null
+        _auditFinishShelfPrompt.value = null
+        repo.prefs.auditDraftJson = ""
         rebuildAuditSession(allItems.value)
         showMessage("Inventurni popis ponastavljen na trenutno knjižno stanje.")
     }
 
     private fun rebuildAuditSession(items: List<InventoryItem>) {
-        val entries = mutableListOf<AuditEntry>()
-        for (item in items) {
-            for (b in item.breakdown) {
-                for (loc in b.locations) {
-                    if (loc.boxId != null) continue
-                    val shelfName = loc.name.ifBlank { "Brez lokacije" }
-                    entries.add(
-                        AuditEntry(
-                            key = "${item.sku}_b${b.boxNum}_$shelfName",
-                            sku = item.sku,
-                            name = item.name,
-                            category = item.category,
-                            boxNum = b.boxNum,
-                            boxTotal = item.boxTotal,
-                            shelf = shelfName,
-                            warehouse = loc.warehouse,
-                            bookQty = loc.count,
-                            countedQty = 0,
-                            isCounted = false
-                        )
-                    )
+        val (fresh, _) = AuditSessionLogic.mergeEntriesWithInventory(items, emptyList(), null)
+        _auditEntries.value = fresh
+    }
+
+    fun handleAuditScannedItem(rawSkuOrCode: String, explicitBoxNum: Int? = null) {
+        val clean = rawSkuOrCode.trim()
+        if (clean.isEmpty()) return
+        val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
+        val boxNum = explicitBoxNum ?: mappedBox
+
+        when (val outcome = AuditSessionLogic.processScan(
+            entries = _auditEntries.value,
+            items = allItems.value,
+            resolvedSku = resolvedSku,
+            explicitBoxNum = boxNum,
+            lockedShelf = _auditShelfFilter.value,
+            delta = 1
+        )) {
+            is AuditScanOutcome.Counted -> {
+                _auditEntries.value = outcome.entries
+                _auditUndoStack.value = (_auditUndoStack.value + outcome.undoAction).takeLast(30)
+                _auditLastFeedback.value = outcome.undoAction
+                _auditScanInput.value = ""
+                persistAuditDraft()
+                if (outcome.isSurplus) {
+                    feedback.playWarningTone()
+                    feedback.vibrateWarning()
+                } else {
+                    feedback.playSuccessBeep()
+                    feedback.vibrateSuccess()
                 }
             }
+            is AuditScanOutcome.NeedsBoxChoice -> {
+                feedback.playShelfChime()
+                feedback.vibrateShort()
+                _auditBoxChoicePrompt.value = outcome.prompt
+            }
+            is AuditScanOutcome.WrongShelf -> {
+                feedback.playWarningTone()
+                feedback.vibrateWarning()
+                _auditWrongShelfPrompt.value = outcome.prompt
+            }
+            is AuditScanOutcome.UnknownItem -> {
+                feedback.playWarningTone()
+                showMessage("Šifre $clean ni v bazi.")
+            }
         }
-        _auditEntries.value = entries
     }
 
     fun incrementAuditBySku(skuRaw: String, delta: Int = 1) {
+        if (delta == 1) {
+            handleAuditScannedItem(skuRaw, null)
+            return
+        }
         val clean = skuRaw.trim()
         if (clean.isEmpty()) return
+        val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
         val shelfF = _auditShelfFilter.value
         val list = _auditEntries.value.toMutableList()
         val matchIdx = list.indexOfFirst {
-            it.sku == clean && (shelfF == "all" || it.shelf.equals(shelfF, ignoreCase = true))
+            it.sku == resolvedSku &&
+                (mappedBox == null || it.boxNum == mappedBox) &&
+                (shelfF == "all" || it.shelf.equals(shelfF, ignoreCase = true))
         }
         if (matchIdx >= 0) {
             val e = list[matchIdx]
+            val prevQty = e.countedQty
+            val wasCounted = e.isCounted
             val next = max(0, (if (e.isCounted) e.countedQty else 0) + delta)
             list[matchIdx] = e.copy(countedQty = next, isCounted = true)
             _auditEntries.value = list
+            val undo = AuditScanAction(e.key, prevQty, wasCounted, false, "✓ ${e.name}: $next kos")
+            _auditUndoStack.value = (_auditUndoStack.value + undo).takeLast(30)
+            _auditLastFeedback.value = undo
             _auditScanInput.value = ""
+            persistAuditDraft()
             feedback.playSuccessBeep()
-            showMessage("Šteto: ${e.name} ($next kos)")
         } else {
             showMessage("Šifre $clean ni na izbranem regalu.")
         }
+    }
+
+    fun resolveAuditBoxChoice(boxNum: Int) {
+        val prompt = _auditBoxChoicePrompt.value ?: return
+        _auditBoxChoicePrompt.value = null
+        handleAuditScannedItem(prompt.item.sku, boxNum)
+    }
+
+    fun dismissAuditBoxChoice() {
+        _auditBoxChoicePrompt.value = null
+    }
+
+    fun resolveAuditWrongShelfAsSurplus() {
+        val prompt = _auditWrongShelfPrompt.value ?: return
+        _auditWrongShelfPrompt.value = null
+        val (updatedList, action) = AuditSessionLogic.addUnexpectedSurplus(_auditEntries.value, prompt, qty = 1)
+        _auditEntries.value = updatedList
+        _auditUndoStack.value = (_auditUndoStack.value + action).takeLast(30)
+        _auditLastFeedback.value = action
+        persistAuditDraft()
+        feedback.playShelfChime()
+        feedback.vibrateShort()
+    }
+
+    fun resolveAuditWrongShelfByMoving(fromShelf: String, qty: Int = 1) {
+        val prompt = _auditWrongShelfPrompt.value ?: return
+        _auditWrongShelfPrompt.value = null
+        viewModelScope.launch {
+            runCatching {
+                repo.moveStock(
+                    sku = prompt.sku,
+                    boxNum = prompt.boxNum,
+                    fromShelf = fromShelf,
+                    toShelf = prompt.lockedShelf,
+                    amount = qty,
+                    note = "Premik med inventuro"
+                )
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
+                val updatedItems = withTimeoutOrNull(1500L) {
+                    allItems.first { list ->
+                        list.any { item ->
+                            item.sku == prompt.sku && item.breakdown.any { b ->
+                                b.boxNum == prompt.boxNum && b.locations.any { l ->
+                                    l.boxId == null && l.name.equals(prompt.lockedShelf, ignoreCase = true) && l.count > 0
+                                }
+                            }
+                        }
+                    }
+                } ?: allItems.value
+                val (merged, _) = AuditSessionLogic.mergeEntriesWithInventory(updatedItems, _auditEntries.value, null)
+                _auditEntries.value = merged
+                handleAuditScannedItem(prompt.sku, prompt.boxNum)
+                showMessage("Prestavljeno z $fromShelf → ${prompt.lockedShelf} in prešteto.")
+            }.onFailure { err ->
+                feedback.playWarningTone()
+                showMessage(err.message ?: "Napaka pri premiku med inventuro")
+            }
+        }
+    }
+
+    fun dismissAuditWrongShelf() {
+        _auditWrongShelfPrompt.value = null
+    }
+
+    fun undoLastAuditScan() {
+        val stack = _auditUndoStack.value
+        val last = stack.lastOrNull() ?: return
+        _auditEntries.value = AuditSessionLogic.undoLastScan(_auditEntries.value, last)
+        _auditUndoStack.value = stack.dropLast(1)
+        _auditLastFeedback.value = _auditUndoStack.value.lastOrNull()
+        persistAuditDraft()
+        feedback.vibrateShort()
+        showMessage("Zadnji sken razveljavljen.")
     }
 
     fun updateAuditEntryCount(key: String, newCount: Int) {
         _auditEntries.value = _auditEntries.value.map {
             if (it.key == key) it.copy(countedQty = max(0, newCount), isCounted = true) else it
         }
+        persistAuditDraft()
     }
 
     fun matchAuditEntryToBook(key: String) {
         _auditEntries.value = _auditEntries.value.map {
             if (it.key == key) it.copy(countedQty = it.bookQty, isCounted = true) else it
         }
+        persistAuditDraft()
     }
 
-    fun applyAuditResults() {
+    fun requestFinishAuditShelf(shelf: String) {
+        if (shelf.isBlank() || shelf == "all") return
+        val uncounted = _auditEntries.value.filter {
+            !it.isCounted && it.shelf.equals(shelf, ignoreCase = true)
+        }
+        if (uncounted.isEmpty()) {
+            _auditCompletedShelves.value = _auditCompletedShelves.value + shelf
+            persistAuditDraft()
+            feedback.playShelfChime()
+            feedback.vibrateSuccess()
+            showMessage("✅ Polica $shelf zaključena.")
+        } else {
+            feedback.playWarningTone()
+            _auditFinishShelfPrompt.value = AuditFinishShelfPrompt(shelf = shelf, uncountedEntries = uncounted)
+        }
+    }
+
+    fun confirmFinishAuditShelf(markMissingAsZero: Boolean) {
+        val prompt = _auditFinishShelfPrompt.value ?: return
+        _auditFinishShelfPrompt.value = null
+        _auditEntries.value = AuditSessionLogic.resolveUncountedOnShelf(
+            entries = _auditEntries.value,
+            shelf = prompt.shelf,
+            markAsZero = markMissingAsZero
+        )
+        _auditCompletedShelves.value = _auditCompletedShelves.value + prompt.shelf
+        persistAuditDraft()
+        feedback.playShelfChime()
+        feedback.vibrateSuccess()
+        showMessage("✅ Polica ${prompt.shelf} zaključena (${prompt.uncountedEntries.size} nepreštetih urejenih).")
+    }
+
+    fun dismissFinishAuditShelf() {
+        _auditFinishShelfPrompt.value = null
+    }
+
+    fun reopenAuditShelf(shelf: String) {
+        _auditCompletedShelves.value = _auditCompletedShelves.value.filterNot {
+            it.equals(shelf, ignoreCase = true)
+        }.toSet()
+        persistAuditDraft()
+    }
+
+    fun requestApplyAuditResults() {
+        val summary = AuditSessionLogic.computeDiffSummary(_auditEntries.value)
+        if (summary.changedEntries.isEmpty()) {
+            showMessage("Ni odstopanj za uskladitev zaloge.")
+            return
+        }
+        _auditConfirmApplyOpen.value = true
+    }
+
+    fun dismissApplyAuditResults() {
+        _auditConfirmApplyOpen.value = false
+    }
+
+    fun confirmApplyAuditResults() {
+        _auditConfirmApplyOpen.value = false
         viewModelScope.launch {
             runCatching {
                 val adj = repo.applyAuditResults(_auditEntries.value)
+                _auditCompletedShelves.value = emptySet()
+                _auditUndoStack.value = emptyList()
+                _auditLastFeedback.value = null
+                repo.prefs.auditDraftJson = ""
                 rebuildAuditSession(allItems.value)
                 feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
                 showMessage("Inventura potrjena ($adj lokacij usklajenih).")
             }.onFailure { showMessage(it.message ?: "Napaka pri potrditvi inventure") }
         }
@@ -1333,41 +2131,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _quickScannerContinuous.value = !_quickScannerContinuous.value
     }
 
-    fun onQuickScannerDetected(code: String) {
+    fun onQuickScannerDetected(code: String, explicitBoxNum: Int? = null) {
         val clean = code.trim()
         if (clean.isEmpty()) return
-        feedback.playSuccessBeep()
-        feedback.vibrateSuccess()
 
         when (_quickScannerTarget.value) {
             QuickScannerTarget.INVENTORY_SEARCH -> {
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
                 val (resolvedSku, mappedBox) = resolveCodeToSkuAndBox(clean)
                 _searchQuery.value = if (mappedBox != null) resolvedSku else clean
                 closeQuickScanner()
             }
             QuickScannerTarget.REPLENISHMENT -> {
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
                 lookupReplenishmentSku(clean)
                 closeQuickScanner()
             }
             QuickScannerTarget.AUDIT -> {
                 if (WarehouseOcrParser.isShelfQRCode(clean)) {
                     val info = WarehouseOcrParser.parseShelfQR(clean)
-                    _auditShelfFilter.value = info.code
+                    setAuditShelfFilter(info.code)
+                    feedback.playShelfChime()
+                    feedback.vibrateShort()
                     showMessage("Regal inventure: ${info.code}")
                 } else {
-                    val (resolvedSku, _) = resolveCodeToSkuAndBox(clean)
-                    incrementAuditBySku(resolvedSku, 1)
+                    handleAuditScannedItem(clean, explicitBoxNum)
                 }
                 if (!_quickScannerContinuous.value) {
                     closeQuickScanner()
                 }
             }
             QuickScannerTarget.MIXED_BOX_PACK -> {
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
                 val (resolvedSku, _) = resolveCodeToSkuAndBox(clean)
                 _mixedPackPendingSku.value = resolvedSku
                 closeQuickScanner()
             }
             QuickScannerTarget.PAIR_BARCODE -> {
+                feedback.playSuccessBeep()
+                feedback.vibrateSuccess()
                 _pairBarcodeScannedCode.value = clean
                 closeQuickScanner()
             }
@@ -1530,7 +2335,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun resetUiStateAfterDatabaseWipe() {
         _auditEntries.value = emptyList()
+        _auditCompletedShelves.value = emptySet()
+        _auditUndoStack.value = emptyList()
+        _auditLastFeedback.value = null
+        _auditWrongShelfPrompt.value = null
+        _auditBoxChoicePrompt.value = null
+        _auditFinishShelfPrompt.value = null
+        _auditConfirmApplyOpen.value = false
+        _auditConfirmResetOpen.value = false
+        repo.prefs.auditDraftJson = ""
         _currentScanResult.value = null
+        _lookupResult.value = null
+        _moveWorkflow.value = MoveWorkflowState()
         _pendingPairBarcode.value = null
         _dispatchModal.value = null
         _mixedPackDraftItems.value = emptyList()

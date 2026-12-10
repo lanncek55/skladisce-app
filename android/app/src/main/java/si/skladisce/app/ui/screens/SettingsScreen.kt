@@ -40,6 +40,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,6 +85,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val cloudStatus by viewModel.cloudStatus.collectAsState()
     val scattered by viewModel.scatteredItems.collectAsState()
     val otaState by viewModel.otaState.collectAsState()
+    val startScreen by viewModel.startScreen.collectAsState()
 
     var newWhName by remember { mutableStateOf("") }
     var showConfirmClearAll by remember { mutableStateOf(false) }
@@ -111,6 +113,34 @@ fun SettingsScreen(viewModel: MainViewModel) {
     ) {
         item {
             Text("Nastavitve, Izvozi & Lokacije", color = SkladisceColors.TextMain, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+        }
+
+        // Začetni zaslon ob zagonu
+        item {
+            SkladisceCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Začetni zaslon ob odprtju", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Izberi, kateri zaslon naj se prikaže ob zagonu aplikacije.",
+                        color = SkladisceColors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = startScreen != "scanner",
+                            onClick = { viewModel.setStartScreen("home") },
+                            label = { Text("🏠 Domov (priporočeno)", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = startScreen == "scanner",
+                            onClick = { viewModel.setStartScreen("scanner") },
+                            label = { Text("📷 Kamera", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
         }
 
         // 0. Strežniška sinhronizacija (cPanel)

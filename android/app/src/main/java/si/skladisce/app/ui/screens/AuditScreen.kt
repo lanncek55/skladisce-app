@@ -21,30 +21,29 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -52,23 +51,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import si.skladisce.app.data.model.AuditEntry
 import si.skladisce.app.ui.MainViewModel
-import si.skladisce.app.ui.QuickScannerTarget
+import si.skladisce.app.ui.ScannerMode
 import si.skladisce.app.ui.theme.SkladisceCard
 import si.skladisce.app.ui.theme.SkladisceColors
-import si.skladisce.app.ui.theme.StatTile
 import si.skladisce.app.ui.theme.StatusPill
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AuditScreen(viewModel: MainViewModel) {
     val entries by viewModel.auditEntries.collectAsState()
     val shelfFilter by viewModel.auditShelfFilter.collectAsState()
     val itemFilter by viewModel.auditItemFilter.collectAsState()
     val scanInput by viewModel.auditScanInput.collectAsState()
-
-    val shelves = remember(entries) {
-        listOf("all") + entries.map { it.shelf }.distinct().sorted()
-    }
+    val shelfSummaries by viewModel.auditShelfSummaries.collectAsState()
+    val diffSummary by viewModel.auditDiffSummary.collectAsState()
+    val lastFeedback by viewModel.auditLastFeedback.collectAsState()
 
     val filteredByShelf = remember(entries, shelfFilter) {
         entries.filter { shelfFilter == "all" || it.shelf.equals(shelfFilter, ignoreCase = true) }
@@ -83,12 +79,15 @@ fun AuditScreen(viewModel: MainViewModel) {
         }
     }
 
-    val totalPos = filteredByShelf.size
-    val totalCountedQty = filteredByShelf.filter { it.isCounted }.sumOf { it.countedQty }
-    val matchedCount = filteredByShelf.count { it.isCounted && it.diff == 0 }
-    val diffCount = filteredByShelf.count { it.isCounted && it.diff != 0 }
+    val completedShelves = remember(shelfSummaries) { shelfSummaries.count { it.isCompleted } }
+    val totalShelves = shelfSummaries.size
+    val totalCountedPos = entries.count { it.isCounted }
+    val progressFrac = if (entries.isNotEmpty()) (totalCountedPos.toFloat() / entries.size.toFloat()).coerceIn(0f, 1f) else 0f
 
-    var dropdownExpanded by remember { mutableStateOf(false) }
+    val activeShelfSummary = remember(shelfSummaries, shelfFilter) {
+        if (shelfFilter == "all") null
+        else shelfSummaries.firstOrNull { it.shelf.equals(shelfFilter, ignoreCase = true) }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -96,7 +95,7 @@ fun AuditScreen(viewModel: MainViewModel) {
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 92.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Glava in Ponastavi
+            // Glava in Ponastavi (varno s potrditvenim oknom)
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -104,11 +103,11 @@ fun AuditScreen(viewModel: MainViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text("Inventura po regalih", color = SkladisceColors.TextMain, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
-                        Text("Štetje in uskladitev knjižnega stanja", color = SkladisceColors.TextMuted, fontSize = 12.sp)
+                        Text("Popis zalog po regalih", color = SkladisceColors.TextMain, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("Voden pregled z varovalom pred napakami", color = SkladisceColors.TextMuted, fontSize = 12.sp)
                     }
                     OutlinedButton(
-                        onClick = { viewModel.resetAuditSession() },
+                        onClick = { viewModel.requestResetAuditSession() },
                         border = BorderStroke(1.dp, SkladisceColors.Danger.copy(alpha = 0.5f)),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
@@ -120,47 +119,96 @@ fun AuditScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // 4 statistične kartice
+            // Splošni napredek + gumb za deljen zaslon s kamero
             item {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatTile("Pozicij", "$totalPos", SkladisceColors.Primary, Modifier.weight(1f))
-                    StatTile("Prešteto", "$totalCountedQty", SkladisceColors.TextMain, Modifier.weight(1f))
-                    StatTile("Usklajeno", "$matchedCount", SkladisceColors.Success, Modifier.weight(1f))
-                    StatTile("Odstopanja", "$diffCount", if (diffCount > 0) SkladisceColors.Danger else SkladisceColors.TextMuted, Modifier.weight(1f))
+                SkladisceCard(
+                    borderColor = SkladisceColors.Primary.copy(alpha = 0.45f),
+                    containerColor = Color(0xFF0E1B2D)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Preverjeno $completedShelves / $totalShelves polic",
+                                color = SkladisceColors.TextMain,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp
+                            )
+                            Text(
+                                "Prešteto $totalCountedPos/${entries.size} poz. · Razlik: ${diffSummary.changedEntries.size}",
+                                color = if (diffSummary.changedEntries.isNotEmpty()) SkladisceColors.Warning else SkladisceColors.TextMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { progressFrac },
+                            color = SkladisceColors.Primary,
+                            trackColor = SkladisceColors.BgCardElevated,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                        )
+                        Button(
+                            onClick = {
+                                viewModel.openScanner(
+                                    mode = ScannerMode.AUDIT,
+                                    shelfCode = shelfFilter.takeIf { it != "all" }
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Primary),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth().height(44.dp)
+                        ) {
+                            Icon(Icons.Default.CameraAlt, null, tint = Color(0xFF042F2E), modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Popis s kamero (deljen zaslon)",
+                                color = Color(0xFF042F2E),
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
                 }
             }
 
-            // Izbira regala + vnos šifre + skener
+            // Vodoraven trak polic s statusom (✅ / 🔄 / ⬜) + ročni vnos šifre
             item {
                 SkladisceCard(Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ExposedDropdownMenuBox(
-                            expanded = dropdownExpanded,
-                            onExpandedChange = { dropdownExpanded = !dropdownExpanded }
+                        Text("Izberi regal ali polico:", color = SkladisceColors.TextMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            OutlinedTextField(
-                                value = if (shelfFilter == "all") "Vsi regali in police" else shelfFilter,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text("Izberi regal za popis") },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
-                                modifier = Modifier
-                                    .menuAnchor()
-                                    .fillMaxWidth()
+                            FilterChip(
+                                selected = shelfFilter == "all",
+                                onClick = { viewModel.setAuditShelfFilter("all") },
+                                label = { Text("Vse police (${entries.size})", fontSize = 11.5.sp) }
                             )
-                            ExposedDropdownMenu(
-                                expanded = dropdownExpanded,
-                                onDismissRequest = { dropdownExpanded = false }
-                            ) {
-                                shelves.forEach { sh ->
-                                    DropdownMenuItem(
-                                        text = { Text(if (sh == "all") "Vsi regali in police" else sh) },
-                                        onClick = {
-                                            viewModel.setAuditShelfFilter(sh)
-                                            dropdownExpanded = false
-                                        }
-                                    )
+                            shelfSummaries.forEach { sh ->
+                                val icon = when {
+                                    sh.isCompleted -> "✅ "
+                                    sh.countedPositions > 0 -> "🔄 "
+                                    else -> "⬜ "
                                 }
+                                FilterChip(
+                                    selected = shelfFilter.equals(sh.shelf, ignoreCase = true),
+                                    onClick = { viewModel.setAuditShelfFilter(sh.shelf) },
+                                    label = {
+                                        Text(
+                                            "$icon${sh.shelf} (${sh.countedPositions}/${sh.totalPositions})",
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+                                )
                             }
                         }
 
@@ -172,25 +220,102 @@ fun AuditScreen(viewModel: MainViewModel) {
                             OutlinedTextField(
                                 value = scanInput,
                                 onValueChange = { viewModel.setAuditScanInput(it) },
-                                label = { Text("Šifra artikla (SKU)") },
+                                label = { Text("Šifra (SKU) ali črtna koda") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.weight(1f)
                             )
                             Button(
-                                onClick = { viewModel.openQuickScanner(QuickScannerTarget.AUDIT, continuous = true) },
-                                colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.PrimaryDark),
-                                contentPadding = PaddingValues(12.dp),
-                                modifier = Modifier.height(52.dp)
-                            ) {
-                                Icon(Icons.Default.CameraAlt, contentDescription = "Zaporedni skener")
-                            }
-                            Button(
                                 onClick = { viewModel.incrementAuditBySku(scanInput, 1) },
                                 colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Success),
                                 modifier = Modifier.height(52.dp)
                             ) {
-                                Text("Štej (+1)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text("Štej (+1)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF032E1E))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Zadnji sken + gumb Razveljavi
+            lastFeedback?.let { fb ->
+                item {
+                    SkladisceCard(
+                        borderColor = if (fb.isWarning) SkladisceColors.Warning else SkladisceColors.Success,
+                        containerColor = if (fb.isWarning) Color(0x22F59E0B) else Color(0x2210B981),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = fb.summaryText,
+                                color = if (fb.isWarning) SkladisceColors.Warning else SkladisceColors.Success,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { viewModel.undoLastAuditScan() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Undo, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Razveljavi", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Zaključek izbrane police (z varovalko za nepreštete)
+            if (shelfFilter != "all") {
+                item {
+                    val isDone = activeShelfSummary?.isCompleted == true
+                    val uncountedCount = filteredByShelf.count { !it.isCounted }
+                    SkladisceCard(
+                        borderColor = if (isDone) SkladisceColors.Success else SkladisceColors.Border,
+                        containerColor = if (isDone) Color(0xFF0D2820) else SkladisceColors.BgCardElevated
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    if (isDone) "✅ Polica $shelfFilter je zaključena" else "Polica $shelfFilter v delu",
+                                    color = SkladisceColors.TextMain,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    if (uncountedCount == 0) "Vse pozicije na tej polici so preštete."
+                                    else "Še $uncountedCount nepreštetih pozicij na tej polici.",
+                                    color = SkladisceColors.TextMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            if (isDone) {
+                                OutlinedButton(onClick = { viewModel.reopenAuditShelf(shelfFilter) }) {
+                                    Text("Ponovno odpri", fontSize = 11.5.sp)
+                                }
+                            } else {
+                                Button(
+                                    onClick = { viewModel.requestFinishAuditShelf(shelfFilter) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Success)
+                                ) {
+                                    Icon(Icons.Default.CheckCircle, null, tint = Color(0xFF032E1E), modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Zaključi polico", color = Color(0xFF032E1E), fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                                }
                             }
                         }
                     }
@@ -199,15 +324,19 @@ fun AuditScreen(viewModel: MainViewModel) {
 
             // Filtri postavk
             item {
+                val filterTotal = filteredByShelf.size
+                val filterDiff = filteredByShelf.count { it.isCounted && it.diff != 0 }
+                val filterUncounted = filteredByShelf.count { !it.isCounted }
+                val filterMatched = filteredByShelf.count { it.isCounted && it.diff == 0 }
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(
-                        "all" to "Vse ($totalPos)",
-                        "diff" to "Samo odstopanja ($diffCount)",
-                        "uncounted" to "Neprešteto (${filteredByShelf.count { !it.isCounted }})",
-                        "matched" to "Usklajeno ($matchedCount)"
+                        "all" to "Vse ($filterTotal)",
+                        "uncounted" to "Neprešteto ($filterUncounted)",
+                        "diff" to "Samo odstopanja ($filterDiff)",
+                        "matched" to "Usklajeno ($filterMatched)"
                     ).forEach { (id, label) ->
                         FilterChip(
                             selected = itemFilter == id,
@@ -244,18 +373,24 @@ fun AuditScreen(viewModel: MainViewModel) {
             ) {
                 OutlinedButton(
                     onClick = { viewModel.exportAuditReportPdf() },
-                    modifier = Modifier.weight(0.9f)
+                    modifier = Modifier.weight(0.85f)
                 ) {
                     Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp), tint = SkladisceColors.Primary)
                     Spacer(Modifier.width(4.dp))
                     Text("PDF zapisnik", fontSize = 12.sp)
                 }
                 Button(
-                    onClick = { viewModel.applyAuditResults() },
+                    onClick = { viewModel.requestApplyAuditResults() },
                     colors = ButtonDefaults.buttonColors(containerColor = SkladisceColors.Success),
-                    modifier = Modifier.weight(1.3f)
+                    modifier = Modifier.weight(1.35f)
                 ) {
-                    Text("Potrdi in uskladi zalogo", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    val ch = diffSummary.changedEntries.size
+                    Text(
+                        if (ch > 0) "Preglej in potrdi ($ch)" else "Potrdi in uskladi zalogo",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        color = Color(0xFF032E1E)
+                    )
                 }
             }
         }
@@ -269,6 +404,7 @@ private fun AuditEntryRowCard(
     onMatchBook: () -> Unit
 ) {
     val borderCol = when {
+        entry.isUnexpected -> SkladisceColors.Warning.copy(alpha = 0.75f)
         !entry.isCounted -> SkladisceColors.Border
         entry.diff == 0 -> SkladisceColors.Success.copy(alpha = 0.55f)
         else -> SkladisceColors.Danger.copy(alpha = 0.65f)
@@ -282,6 +418,9 @@ private fun AuditEntryRowCard(
                         Text(entry.sku, color = SkladisceColors.Primary, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
                         StatusPill("Šk. ${entry.boxNum}/${entry.boxTotal}", SkladisceColors.TextMuted, SkladisceColors.BgCardElevated)
                         StatusPill(entry.shelf, SkladisceColors.Accent, Color(0x226366F1))
+                        if (entry.isUnexpected) {
+                            StatusPill("Višek (nova lok.)", SkladisceColors.Warning, SkladisceColors.WarningBg)
+                        }
                     }
                     Text(entry.name, color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                     Text("Knjižno stanje: ${entry.bookQty} kos", color = SkladisceColors.TextMuted, fontSize = 11.5.sp)
@@ -335,15 +474,17 @@ private fun AuditEntryRowCard(
                     ) { Text("+", fontWeight = FontWeight.Bold) }
                 }
 
-                OutlinedButton(
-                    onClick = onMatchBook,
-                    border = BorderStroke(1.dp, SkladisceColors.Success.copy(alpha = 0.5f)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp), tint = SkladisceColors.Success)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Usklajeno (${entry.bookQty})", color = SkladisceColors.Success, fontSize = 11.5.sp)
+                if (!entry.isUnexpected) {
+                    OutlinedButton(
+                        onClick = onMatchBook,
+                        border = BorderStroke(1.dp, SkladisceColors.Success.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp), tint = SkladisceColors.Success)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Usklajeno (${entry.bookQty})", color = SkladisceColors.Success, fontSize = 11.5.sp)
+                    }
                 }
             }
         }

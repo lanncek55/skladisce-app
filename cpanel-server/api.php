@@ -569,6 +569,7 @@ try {
                     continue;
                 }
 
+                clear_tombstone($pdo, 'stock_location', $stockId);
                 db_upsert($pdo, 'stock_locations', [
                     'id'           => $stockId,
                     'sku'          => $sku,

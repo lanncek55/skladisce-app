@@ -161,6 +161,17 @@ class SyncPrefs internal constructor(
         get() = prefs.getBoolean(KEY_CLOUD_AUTO_SYNC, true)
         set(value) { prefs.edit().putBoolean(KEY_CLOUD_AUTO_SYNC, value).apply() }
 
+    var startScreen: String
+        get() = prefs.getString(KEY_START_SCREEN, "home") ?: "home"
+        set(value) {
+            val clean = if (value == "scanner") "scanner" else "home"
+            prefs.edit().putString(KEY_START_SCREEN, clean).apply()
+        }
+
+    var auditDraftJson: String
+        get() = prefs.getString(KEY_AUDIT_DRAFT_JSON, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_AUDIT_DRAFT_JSON, value).apply() }
+
     fun clearCloudSession(keepUrl: Boolean = true) {
         tokenStore.clearToken()
         prefs.edit().apply {
@@ -199,6 +210,8 @@ class SyncPrefs internal constructor(
         private const val KEY_CLOUD_AUTO_SYNC = "skladisce_cloud_auto_sync"
         private const val KEY_LOCAL_MUTATION_SEQ = "skladisce_cloud_local_mut_seq"
         private const val KEY_CLOCK_OFFSET_MS = "skladisce_cloud_clock_offset_ms"
+        private const val KEY_START_SCREEN = "skladisce_start_screen"
+        private const val KEY_AUDIT_DRAFT_JSON = "skladisce_audit_draft_v2"
 
         /**
          * Deterministični 32-bit FNV-1a hash (enak kot v db.js za BLE Mesh združljivost)

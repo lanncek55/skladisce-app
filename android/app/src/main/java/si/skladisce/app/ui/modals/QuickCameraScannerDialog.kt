@@ -64,7 +64,7 @@ fun QuickCameraScannerDialog(
     target: QuickScannerTarget,
     continuousMode: Boolean,
     onToggleContinuous: () -> Unit,
-    onDetectedCode: (String) -> Unit,
+    onDetectedCode: (String, Int?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -108,18 +108,18 @@ fun QuickCameraScannerDialog(
                     isAutoScanEnabled = true,
                     showIdleReticle = true,
                     onScanEvent = { event ->
-                        val code = when (event) {
-                            is ScanEvent.BoxOcr -> event.result.bestSku
-                            is ScanEvent.ProductBarcode -> event.value
-                            is ScanEvent.ShelfQr -> "REGAL:${event.info.code}"
-                            is ScanEvent.MixedBox -> "BOX-${event.boxId}"
+                        val (code, boxNum) = when (event) {
+                            is ScanEvent.BoxOcr -> event.result.bestSku to event.result.boxCurrent
+                            is ScanEvent.ProductBarcode -> event.value to null
+                            is ScanEvent.ShelfQr -> "REGAL:${event.info.code}" to null
+                            is ScanEvent.MixedBox -> "BOX-${event.boxId}" to null
                         }
                         if (code.isNotBlank()) {
                             val now = SystemClock.elapsedRealtime()
                             if (code != lastCode || now - lastTime > 1200L) {
                                 lastCode = code
                                 lastTime = now
-                                onDetectedCode(code)
+                                onDetectedCode(code, boxNum)
                             }
                         }
                     }
@@ -199,7 +199,7 @@ fun QuickCameraScannerDialog(
                                             CameraOcrAnalyzer.analyzeStaticBitmap(bmp)
                                         }
                                         val found = res?.bestSku.orEmpty()
-                                        if (found.isNotBlank()) onDetectedCode(found)
+                                        if (found.isNotBlank()) onDetectedCode(found, res?.boxCurrent)
                                     }
                                 },
                                 onError = {}

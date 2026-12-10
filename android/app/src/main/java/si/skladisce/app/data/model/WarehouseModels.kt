@@ -154,7 +154,8 @@ data class AuditEntry(
     val warehouse: String,
     val bookQty: Int,
     val countedQty: Int,
-    val isCounted: Boolean
+    val isCounted: Boolean,
+    val isUnexpected: Boolean = false
 ) {
     val diff: Int get() = if (isCounted) countedQty - bookQty else 0
 }

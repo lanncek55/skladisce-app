@@ -934,7 +934,8 @@ class WarehouseRepository(
                         sku = entry.sku,
                         boxNum = entry.boxNum,
                         shelf = entry.shelf,
-                        warehouse = existing?.warehouse ?: entry.warehouse,
+                        warehouse = existing?.warehouse
+                            ?: entry.warehouse.ifBlank { WarehouseBusinessLogic.inferWarehouseFromShelf(entry.shelf) },
                         count = max(0, entry.countedQty),
                         isPrimary = existing?.isPrimary ?: true,
                         lastUpdated = rowTs
