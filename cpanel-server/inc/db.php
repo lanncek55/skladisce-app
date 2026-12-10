@@ -120,7 +120,16 @@ function ensure_schema(PDO $pdo, string $driver): void
             name VARCHAR(140) NOT NULL,
             is_store {$tinyInt} NOT NULL DEFAULT 0,
             is_default {$tinyInt} NOT NULL DEFAULT 0,
-            color_hex VARCHAR(16) NOT NULL DEFAULT '#38bdf8'
+            color_hex VARCHAR(16) NOT NULL DEFAULT '#38bdf8',
+            updated_at VARCHAR(40) NOT NULL DEFAULT ''
+        ){$engine}",
+
+        "CREATE TABLE IF NOT EXISTS sync_tombstones (
+            entity_type VARCHAR(32) NOT NULL,
+            entity_id VARCHAR(190) NOT NULL,
+            deleted_at VARCHAR(40) NOT NULL,
+            deleted_by VARCHAR(64) NOT NULL DEFAULT '',
+            PRIMARY KEY (entity_type, entity_id)
         ){$engine}",
 
         "CREATE TABLE IF NOT EXISTS articles (
@@ -180,6 +189,7 @@ function ensure_schema(PDO $pdo, string $driver): void
 
         "CREATE TABLE IF NOT EXISTS replenishment_list (
             id {$autoPk},
+            sync_uid VARCHAR(96) NOT NULL DEFAULT '',
             sku VARCHAR(64) NOT NULL,
             name VARCHAR(190) NOT NULL,
             needed_qty INT NOT NULL DEFAULT 1,
@@ -222,6 +232,36 @@ function ensure_schema(PDO $pdo, string $driver): void
         $pdo->exec($sql);
     }
 
+    // Idempotentna migracija manjkajočih stolpcev v obstoječih SQLite / MySQL bazah
+    $hasCol = function (string $tbl, string $col) use ($pdo, $isMysql): bool {
+        if ($isMysql) {
+            $st = $pdo->prepare(
+                'SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?'
+            );
+            $st->execute([$tbl, $col]);
+            return ((int) $st->fetchColumn()) > 0;
+        }
+        $colsInfo = $pdo->query("PRAGMA table_info({$tbl})")->fetchAll();
+        foreach ($colsInfo as $ci) {
+            if (($ci['name'] ?? '') === $col) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (!$hasCol('warehouses', 'updated_at')) {
+        $pdo->exec("ALTER TABLE warehouses ADD COLUMN updated_at VARCHAR(40) NOT NULL DEFAULT ''");
+    }
+    if (!$hasCol('replenishment_list', 'sync_uid')) {
+        $pdo->exec("ALTER TABLE replenishment_list ADD COLUMN sync_uid VARCHAR(96) NOT NULL DEFAULT ''");
+    }
+    if ($isMysql) {
+        $pdo->exec("UPDATE replenishment_list SET sync_uid = LEFT(CONCAT(sku, '|', target_shelf, '|', created_at), 96) WHERE sync_uid = ''");
+    } else {
+        $pdo->exec("UPDATE replenishment_list SET sync_uid = SUBSTR(sku || '|' || target_shelf || '|' || created_at, 1, 96) WHERE sync_uid = ''");
+    }
+
     // Indeksi (varno idempotentno ustvarjanje)
     $indexes = [
         ['stock_locations', 'idx_stock_sku', 'sku'],
@@ -232,7 +272,9 @@ function ensure_schema(PDO $pdo, string $driver): void
         ['login_attempts', 'idx_attempts_lookup', 'ip_address, username, attempted_at'],
         ['replenishment_list', 'idx_rep_sku', 'sku'],
         ['replenishment_list', 'idx_rep_status', 'status'],
+        ['replenishment_list', 'idx_rep_sync_uid', 'sync_uid'],
         ['article_barcodes', 'idx_barcodes_sku', 'sku'],
+        ['sync_tombstones', 'idx_tomb_deleted', 'deleted_at'],
     ];
 
     foreach ($indexes as [$tbl, $idxName, $cols]) {

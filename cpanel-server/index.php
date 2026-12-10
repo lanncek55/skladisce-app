@@ -16,6 +16,7 @@ header('Pragma: no-cache');
 $vCss = (int) @filemtime(__DIR__ . '/assets/app.css');
 $vBc  = (int) @filemtime(__DIR__ . '/assets/barcode-scanner.js');
 $vRec = (int) @filemtime(__DIR__ . '/assets/receipt-scanner.js');
+$vQr  = (int) @filemtime(__DIR__ . '/assets/shelf-qr-pdf.js');
 $vApp = (int) @filemtime(__DIR__ . '/assets/app.js');
 ?><!DOCTYPE html>
 <html lang="sl">
@@ -37,6 +38,7 @@ $vApp = (int) @filemtime(__DIR__ . '/assets/app.js');
     <div id="toastHost" class="toast-host" aria-live="polite"></div>
     <script src="assets/barcode-scanner.js?v=<?= $vBc ?>" defer></script>
     <script src="assets/receipt-scanner.js?v=<?= $vRec ?>" defer></script>
+    <script src="assets/shelf-qr-pdf.js?v=<?= $vQr ?>" defer></script>
     <script src="assets/app.js?v=<?= $vApp ?>" defer></script>
 </body>
 </html>

@@ -153,6 +153,15 @@ interface WarehouseDao {
     @Query("DELETE FROM replenishment_list")
     suspend fun clearReplenishments()
 
+    @Query("SELECT * FROM replenishment_list WHERE sku = :sku")
+    suspend fun getReplenishmentsForSku(sku: String): List<ReplenishmentEntity>
+
+    @Query("SELECT * FROM replenishment_list WHERE syncUid = :syncUid LIMIT 1")
+    suspend fun getReplenishmentBySyncUid(syncUid: String): ReplenishmentEntity?
+
+    @Query("DELETE FROM replenishment_list WHERE sku = :sku")
+    suspend fun deleteReplenishmentsForSku(sku: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReceivingSession(session: ReceivingSessionEntity)
 
@@ -188,6 +197,21 @@ interface WarehouseDao {
 
     @Query("DELETE FROM article_barcodes")
     suspend fun clearBarcodes()
+
+    @Query("SELECT * FROM sync_tombstones ORDER BY deletedAt DESC")
+    suspend fun getAllTombstones(): List<TombstoneEntity>
+
+    @Query("SELECT * FROM sync_tombstones WHERE entityType = :entityType AND entityId = :entityId LIMIT 1")
+    suspend fun getTombstone(entityType: String, entityId: String): TombstoneEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTombstone(tombstone: TombstoneEntity)
+
+    @Query("DELETE FROM sync_tombstones WHERE entityType = :entityType AND entityId = :entityId")
+    suspend fun deleteTombstone(entityType: String, entityId: String)
+
+    @Query("DELETE FROM sync_tombstones")
+    suspend fun clearTombstones()
 
     @Transaction
     suspend fun runInTransaction(block: suspend () -> Unit) {

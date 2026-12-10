@@ -36,9 +36,18 @@ data class CloudSyncResponse(
     val serverHash: String,
     val addedArticles: Int,
     val updatedRecords: Int,
+    val deletedRecords: Int = 0,
     val addedLogs: Int,
     val payloadJson: String,
     val serverLastWipeAt: String = ""
+)
+
+data class CloudSyncStatusResult(
+    val dbVersion: Int,
+    val hashHex: String,
+    val serverTime: String,
+    val lastWipeAt: String,
+    val articlesCount: Int
 )
 
 data class CloudWipeResult(
@@ -151,9 +160,23 @@ object CloudApiClient {
             serverHash = meta?.str("hashHex").orEmpty(),
             addedArticles = stats?.int("addedArticles", 0) ?: 0,
             updatedRecords = stats?.int("updatedRecords", 0) ?: 0,
+            deletedRecords = stats?.int("deletedRecords", 0) ?: 0,
             addedLogs = stats?.int("addedLogs", 0) ?: 0,
             payloadJson = payloadObj.toString(),
             serverLastWipeAt = meta?.str("lastWipeAt").orEmpty()
+        )
+    }
+
+    suspend fun checkSyncStatus(rawServerUrl: String, token: String): CloudSyncStatusResult = withContext(Dispatchers.IO) {
+        val base = validateAndNormalizeServerUrl(rawServerUrl)
+        val (_, body) = request(base, "sync_status", "GET", token = token, jsonBody = null)
+        val root = JsonParser.parseString(body).asJsonObject
+        CloudSyncStatusResult(
+            dbVersion = root.int("dbVersion", 1),
+            hashHex = root.str("hashHex"),
+            serverTime = root.str("serverTime"),
+            lastWipeAt = root.str("lastWipeAt"),
+            articlesCount = root.int("articlesCount", 0)
         )
     }
 

@@ -18,8 +18,12 @@ import si.skladisce.app.data.db.MovementLogEntity
 import si.skladisce.app.data.db.ReceivingSessionEntity
 import si.skladisce.app.data.db.ReplenishmentEntity
 import si.skladisce.app.data.db.StockLocationEntity
+import si.skladisce.app.data.db.TombstoneEntity
 import si.skladisce.app.data.db.WarehouseDao
 import si.skladisce.app.data.db.WarehouseEntity
+import si.skladisce.app.data.model.MixedBoxItem
+import si.skladisce.app.data.model.ShelfLocEntry
+import si.skladisce.app.data.model.WarehouseBusinessLogic
 
 class CloudSyncMergeTest {
 
@@ -330,6 +334,305 @@ class CloudSyncMergeTest {
         assertEquals(0, prefs.pendingCloudCount)
         assertTrue(repo.getCloudSyncPayloadJson().contains("\"clientLastWipeAt\":\"$wipeTs\""))
     }
+
+    @Test
+    fun `deleteItem creates tombstones and prevents resurrection on sync`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        val oldTs = "2026-12-01T08:00:00.000Z"
+        dao.upsertArticle(ArticleEntity("3618930", "Predalnik LIMFJORDEN", boxTotal = 1, lastUpdated = oldTs))
+        dao.upsertStock(StockLocationEntity("3618930_b1_Regal P-04", "3618930", 1, "Regal P-04", "spodnje", null, 5, true, oldTs))
+        dao.upsertBarcode(ArticleBarcodeEntity("5708294361893", "3618930", 1, "EAN", oldTs))
+
+        repo.deleteItem("3618930")
+        assertEquals(null, dao.getArticle("3618930"))
+        assertTrue(dao.getAllTombstones().any { it.entityType == "article" && it.entityId == "3618930" })
+        assertTrue(dao.getAllTombstones().any { it.entityType == "stock_location" && it.entityId == "3618930_b1_Regal P-04" })
+        assertTrue(dao.getAllTombstones().any { it.entityType == "barcode" && it.entityId == "5708294361893" })
+
+        // Strežnik pošlje star posnetek artikla/zaloge/črtne kode pred izbrisom -> NE sme vstati!
+        val staleRemotePayload = """
+            {
+              "version": 2,
+              "articles": [{"sku":"3618930","name":"Predalnik LIMFJORDEN","boxTotal":1,"lastUpdated":"$oldTs"}],
+              "stockLocations": [{"id":"3618930_b1_Regal P-04","sku":"3618930","boxNum":1,"shelf":"Regal P-04","warehouse":"spodnje","count":5,"isPrimary":true,"lastUpdated":"$oldTs"}],
+              "barcodes": [{"barcode":"5708294361893","sku":"3618930","boxNum":1,"label":"EAN","createdAt":"$oldTs"}],
+              "logs": [{"sku":"3618930","itemName":"Predalnik","boxNum":1,"shelf":"Regal P-04","changeType":"in","changeAmount":2,"resultingQty":7,"deviceId":"devB","timestamp":"$oldTs"}]
+            }
+        """.trimIndent()
+        val mergeRes = repo.mergeSyncPayloadJson(staleRemotePayload, fromCloudSync = true)
+        assertEquals(0, mergeRes.addedArticles)
+        assertEquals(null, dao.getArticle("3618930"))
+        assertEquals(null, dao.getStockById("3618930_b1_Regal P-04"))
+        assertEquals(null, dao.getBarcode("5708294361893"))
+    }
+
+    @Test
+    fun `recreating previously deleted sku with newer timestamp supersedes tombstone`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        dao.upsertTombstone(TombstoneEntity("article", "3655555", "2026-12-05T10:00:00.000Z", "dev1"))
+        dao.upsertTombstone(TombstoneEntity("stock_location", "3655555_b1_Regal A-01", "2026-12-05T10:00:00.000Z", "dev1"))
+
+        val newerRemote = """
+            {
+              "version": 2,
+              "articles": [{"sku":"3655555","name":"Nova komoda","boxTotal":1,"lastUpdated":"2026-12-06T12:00:00.000Z"}],
+              "stockLocations": [{"id":"3655555_b1_Regal A-01","sku":"3655555","boxNum":1,"shelf":"Regal A-01","warehouse":"spodnje","count":3,"isPrimary":true,"lastUpdated":"2026-12-06T12:00:00.000Z"}],
+              "logs": []
+            }
+        """.trimIndent()
+        val res = repo.mergeSyncPayloadJson(newerRemote, fromCloudSync = true)
+        assertEquals(1, res.addedArticles)
+        assertEquals("Nova komoda", dao.getArticle("3655555")?.name)
+        assertEquals(3, dao.getStockById("3655555_b1_Regal A-01")?.count)
+        assertEquals(null, dao.getTombstone("article", "3655555"))
+        assertEquals(null, dao.getTombstone("stock_location", "3655555_b1_Regal A-01"))
+    }
+
+    @Test
+    fun `updateItem tombstones removed shelves and emits adjust barrier so old shelves do not resurrect`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        val oldTs = "2026-12-01T09:00:00.000Z"
+        dao.upsertArticle(ArticleEntity("3670001", "Omara VEDDE", boxTotal = 1, lastUpdated = oldTs))
+        dao.upsertStock(StockLocationEntity("3670001_b1_Regal Stari", "3670001", 1, "Regal Stari", "spodnje", null, 4, true, oldTs))
+
+        repo.updateItem(
+            sku = "3670001",
+            name = "Omara VEDDE",
+            category = "Omare",
+            boxTotal = 1,
+            minQuantity = 1,
+            shelfCapacity = 0,
+            shelfLocation = "",
+            categoryType = "furniture",
+            primaryWarehouse = "spodnje",
+            unit = "kos",
+            notes = "",
+            boxes = mapOf(1 to listOf(ShelfLocEntry("Regal Novi", 4, isPrimary = true, warehouse = "spodnje")))
+        )
+
+        assertEquals(null, dao.getStockById("3670001_b1_Regal Stari"))
+        assertEquals(4, dao.getStockById("3670001_b1_Regal Novi")?.count)
+        assertTrue(dao.getAllTombstones().any { it.entityType == "stock_location" && it.entityId == "3670001_b1_Regal Stari" })
+        assertTrue(dao.getAllLogs().any { it.changeType == "adjust" && it.shelf == "Regal Novi" })
+
+        val staleRemote = """
+            {
+              "version": 2,
+              "stockLocations": [
+                {"id":"3670001_b1_Regal Stari","sku":"3670001","boxNum":1,"shelf":"Regal Stari","warehouse":"spodnje","count":4,"isPrimary":true,"lastUpdated":"$oldTs"}
+              ]
+            }
+        """.trimIndent()
+        repo.mergeSyncPayloadJson(staleRemote, fromCloudSync = true)
+        assertEquals(null, dao.getStockById("3670001_b1_Regal Stari"))
+        assertEquals(4, dao.getStockById("3670001_b1_Regal Novi")?.count)
+    }
+
+    @Test
+    fun `unpairBarcode creates tombstone and prevents barcode resurrection`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        val oldTs = "2026-12-01T08:00:00.000Z"
+        dao.upsertArticle(ArticleEntity("3618930", "Limfjorden", lastUpdated = oldTs))
+        dao.upsertBarcode(ArticleBarcodeEntity("5709998887771", "3618930", 1, "EAN", oldTs))
+
+        repo.unpairBarcode("5709998887771")
+        assertEquals(null, repo.findBarcode("5709998887771"))
+
+        val staleRemote = """
+            {
+              "version": 2,
+              "barcodes": [
+                {"barcode":"5709998887771","sku":"3618930","boxNum":1,"label":"EAN","createdAt":"$oldTs"}
+              ]
+            }
+        """.trimIndent()
+        repo.mergeSyncPayloadJson(staleRemote, fromCloudSync = true)
+        assertEquals(null, repo.findBarcode("5709998887771"))
+    }
+
+    @Test
+    fun `unpackAndDeleteMixedBox tombstones mixed box and stocks without double counting on sync`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        repo.saveMixedBox("105", "zgornje", "M-01", "Mešana", listOf(MixedBoxItem("3610010", "Vzglavnik", 6)))
+        val preJson = repo.getSyncPayloadJson()
+
+        repo.unpackAndDeleteMixedBox("105")
+        assertEquals(null, dao.getMixedBox("105"))
+        assertEquals(0, dao.getStocksForMixedBox("105").size)
+        assertEquals(6, dao.getStockById("3610010_b1_M-01")?.count)
+
+        // Ponovna uveljavitev starega posnetka iz druge naprave NE sme vrniti mešane škatle ali podvojiti kosov
+        repo.mergeSyncPayloadJson(preJson, fromCloudSync = true)
+        assertEquals(null, dao.getMixedBox("105"))
+        assertEquals(0, dao.getStocksForMixedBox("105").size)
+        assertEquals(6, dao.getStockById("3610010_b1_M-01")?.count)
+    }
+
+    @Test
+    fun `replenishments match by syncUid without integer id collision and deletions do not resurrect`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        dao.upsertArticle(ArticleEntity("3600001", "Izdelek 1", lastUpdated = "2026-12-01T08:00:00.000Z"))
+        dao.upsertArticle(ArticleEntity("3600002", "Izdelek 2", lastUpdated = "2026-12-01T08:00:00.000Z"))
+        repo.addToReplenishment("3600001", shelfCapacity = 5, currentShelfQty = 1, targetShelf = "Police A")
+        val localRep = dao.getAllReplenishments().single()
+        assertEquals(1L, localRep.id)
+
+        // Oddaljena naprava ima POVSEM DRUG artikel pod id = 1, a z drugačnim syncUid
+        val remotePayload = """
+            {
+              "version": 2,
+              "replenishmentList": [
+                {"id":1,"syncUid":"rep_web_other_999","sku":"3600002","name":"Izdelek 2","neededQty":3,"currentShelfQty":0,"targetShelf":"Police B","sourceWarehouse":"zgornje","sourceLocation":"R1","status":"pending","transferredQty":0,"createdAt":"2026-12-02T09:00:00.000Z"}
+              ]
+            }
+        """.trimIndent()
+        repo.mergeSyncPayloadJson(remotePayload, fromCloudSync = true)
+        assertEquals(2, dao.getAllReplenishments().size)
+
+        // Brisanje lokalne zahteve zabeleži tombstone in je stari paket ne povrne
+        val tsBeforeDelete = localRep.createdAt
+        repo.removeReplenishmentItem(localRep.id)
+        assertEquals(1, dao.getAllReplenishments().size)
+        val staleRepPayload = """
+            {
+              "version": 2,
+              "replenishmentList": [
+                {"id":1,"syncUid":"${localRep.syncUid}","sku":"3600001","name":"Izdelek 1","neededQty":4,"targetShelf":"Police A","status":"pending","createdAt":"$tsBeforeDelete"}
+              ]
+            }
+        """.trimIndent()
+        repo.mergeSyncPayloadJson(staleRepPayload, fromCloudSync = true)
+        assertEquals(1, dao.getAllReplenishments().size)
+        assertEquals("3600002", dao.getAllReplenishments().single().sku)
+    }
+
+    @Test
+    fun `moveStock emits per-shelf out and in logs and infers store warehouse`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        dao.upsertArticle(ArticleEntity("3622222", "Stol", boxTotal = 1, lastUpdated = "2026-12-01T08:00:00.000Z"))
+        dao.upsertStock(StockLocationEntity("3622222_b1_Regal Z-1", "3622222", 1, "Regal Z-1", "zgornje", null, 8, true, "2026-12-01T08:00:00.000Z"))
+
+        repo.moveStock("3622222", 1, "Regal Z-1", "TRG-01", 3)
+
+        assertEquals(5, dao.getStockById("3622222_b1_Regal Z-1")?.count)
+        val trgLoc = dao.getStockById("3622222_b1_TRG-01")
+        assertEquals(3, trgLoc?.count)
+        assertEquals("trgovina", trgLoc?.warehouse)
+        val moveLogs = dao.getAllLogs().filter { it.sku == "3622222" }
+        assertTrue(moveLogs.any { it.changeType == "out" && it.shelf == "Regal Z-1" && it.changeAmount == -3 })
+        assertTrue(moveLogs.any { it.changeType == "in" && it.shelf == "TRG-01" && it.changeAmount == 3 })
+    }
+
+    @Test
+    fun `no-op sync with identical snapshot does not inflate updatedRecords or bump dbVersion`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        val ts = "2026-12-01T10:00:00.000Z"
+        dao.upsertArticle(ArticleEntity("3633333", "Miza", lastUpdated = ts))
+        dao.upsertStock(StockLocationEntity("3633333_b1_A-01", "3633333", 1, "A-01", "spodnje", null, 5, true, ts))
+        val verBefore = prefs.getDbVersion()
+
+        val identicalPayload = """
+            {
+              "version": 2,
+              "articles": [{"sku":"3633333","name":"Miza","category":"Splošno","boxTotal":1,"minQuantity":0,"shelfCapacity":0,"shelfLocation":"","categoryType":"furniture","primaryWarehouse":"","unit":"kos","notes":"","lastUpdated":"$ts"}],
+              "stockLocations": [{"id":"3633333_b1_A-01","sku":"3633333","boxNum":1,"shelf":"A-01","warehouse":"spodnje","count":5,"isPrimary":true,"lastUpdated":"$ts"}],
+              "logs": []
+            }
+        """.trimIndent()
+        val res = repo.mergeSyncPayloadJson(identicalPayload, fromCloudSync = true)
+        assertEquals(0, res.addedArticles)
+        assertEquals(0, res.updatedRecords)
+        assertEquals(0, res.addedLogs)
+        assertEquals(verBefore, prefs.getDbVersion())
+    }
+
+    @Test
+    fun `receiving session merge unions entries from both devices and finished wins over active`() = runTest {
+        val dao = InMemoryWarehouseDao()
+        val prefs = SyncPrefs(InMemorySharedPreferences())
+        val repo = WarehouseRepository(dao, prefs)
+
+        dao.upsertReceivingSession(
+            ReceivingSessionEntity(
+                id = "rec_99",
+                name = "Prevzem tovornjaka",
+                warehouse = "spodnje",
+                active = true,
+                startedAt = "2026-12-05T08:00:00.000Z",
+                entriesJson = """[{"id":"e1","timestamp":"2026-12-05T08:01:00.000Z","sku":"1001","name":"Art 1","boxNum":1,"boxTotal":1,"shelf":"A-1","warehouse":"spodnje","count":2}]""",
+                totalBoxes = 2,
+                uniqueSkusCount = 1
+            )
+        )
+
+        val peerPayload = """
+            {
+              "version": 2,
+              "receivingSessions": [
+                {
+                  "id": "rec_99",
+                  "name": "Prevzem tovornjaka",
+                  "warehouse": "spodnje",
+                  "active": false,
+                  "startedAt": "2026-12-05T08:00:00.000Z",
+                  "finishedAt": "2026-12-05T09:00:00.000Z",
+                  "initialStockJson": "{}",
+                  "entriesJson": "[{\"id\":\"e2\",\"timestamp\":\"2026-12-05T08:02:00.000Z\",\"sku\":\"1002\",\"name\":\"Art 2\",\"boxNum\":1,\"boxTotal\":1,\"shelf\":\"B-1\",\"warehouse\":\"spodnje\",\"count\":3}]",
+                  "totalBoxes": 3,
+                  "uniqueSkusCount": 1
+                }
+              ]
+            }
+        """.trimIndent()
+        repo.mergeSyncPayloadJson(peerPayload, fromCloudSync = true)
+
+        val merged = dao.getReceivingSessionById("rec_99")!!
+        assertFalse(merged.active)
+        assertEquals(5, merged.totalBoxes)
+        assertEquals(2, merged.uniqueSkusCount)
+        assertTrue(merged.entriesJson.contains("\"e1\""))
+        assertTrue(merged.entriesJson.contains("\"e2\""))
+    }
+
+    @Test
+    fun `monotonic isoNow clock offset produces strictly increasing server-aligned timestamps`() {
+        WarehouseBusinessLogic.resetClockForTests()
+        try {
+            WarehouseBusinessLogic.clockOffsetMs = 60_000L
+            val t1 = WarehouseBusinessLogic.isoNow()
+            val t2 = WarehouseBusinessLogic.isoNow()
+            val m1 = WarehouseRepository.parseIsoMillis(t1)
+            val m2 = WarehouseRepository.parseIsoMillis(t2)
+            assertTrue("Expected strictly increasing timestamps: $m1 vs $m2", m2 > m1)
+            assertTrue("Expected server offset applied (+60s)", m1 >= System.currentTimeMillis() + 50_000L)
+        } finally {
+            WarehouseBusinessLogic.resetClockForTests()
+        }
+    }
 }
 
 private class InMemorySharedPreferences : SharedPreferences {
@@ -378,6 +681,7 @@ private class InMemoryWarehouseDao : WarehouseDao {
     private val logs = mutableListOf<MovementLogEntity>()
     private val receiving = linkedMapOf<String, ReceivingSessionEntity>()
     private val barcodes = linkedMapOf<String, ArticleBarcodeEntity>()
+    private val tombstones = linkedMapOf<String, TombstoneEntity>()
     private var logSeq = 1L
     private var repSeq = 1L
 
@@ -438,6 +742,9 @@ private class InMemoryWarehouseDao : WarehouseDao {
     override suspend fun deleteReplenishment(id: Long) { reps.remove(id) }
     override suspend fun clearCompletedReplenishments() { reps.entries.removeIf { it.value.status == "completed" } }
     override suspend fun clearReplenishments() { reps.clear() }
+    override suspend fun getReplenishmentsForSku(sku: String): List<ReplenishmentEntity> = reps.values.filter { it.sku == sku }
+    override suspend fun getReplenishmentBySyncUid(syncUid: String): ReplenishmentEntity? = reps.values.firstOrNull { it.syncUid == syncUid }
+    override suspend fun deleteReplenishmentsForSku(sku: String) { reps.entries.removeIf { it.value.sku == sku } }
     override suspend fun upsertReceivingSession(session: ReceivingSessionEntity) { receiving[session.id] = session }
     override suspend fun deleteReceivingSession(id: String) { receiving.remove(id) }
     override suspend fun clearReceivingSessions() { receiving.clear() }
@@ -452,5 +759,15 @@ private class InMemoryWarehouseDao : WarehouseDao {
     override suspend fun deleteBarcode(barcode: String) { barcodes.remove(barcode) }
     override suspend fun deleteBarcodesForSku(sku: String) { barcodes.entries.removeIf { it.value.sku == sku } }
     override suspend fun clearBarcodes() { barcodes.clear() }
+    override suspend fun getAllTombstones(): List<TombstoneEntity> = tombstones.values.toList()
+    override suspend fun getTombstone(entityType: String, entityId: String): TombstoneEntity? =
+        tombstones["$entityType|$entityId"]
+    override suspend fun upsertTombstone(tombstone: TombstoneEntity) {
+        tombstones["${tombstone.entityType}|${tombstone.entityId}"] = tombstone
+    }
+    override suspend fun deleteTombstone(entityType: String, entityId: String) {
+        tombstones.remove("$entityType|$entityId")
+    }
+    override suspend fun clearTombstones() { tombstones.clear() }
     override suspend fun runInTransaction(block: suspend () -> Unit) { block() }
 }

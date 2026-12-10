@@ -10,6 +10,7 @@ import si.skladisce.app.cloud.CloudSyncManager
 import si.skladisce.app.data.SyncPrefs
 import si.skladisce.app.data.WarehouseRepository
 import si.skladisce.app.data.db.AppDatabase
+import si.skladisce.app.data.model.WarehouseBusinessLogic
 import si.skladisce.app.util.FeedbackManager
 
 class SkladisceApplication : Application() {
@@ -32,6 +33,7 @@ class SkladisceApplication : Application() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
         prefs = SyncPrefs(this)
+        WarehouseBusinessLogic.clockOffsetMs = prefs.serverClockOffsetMs
         repository = WarehouseRepository(database.warehouseDao(), prefs)
         bleSyncManager = BleMeshSyncManager(this, repository, prefs)
         cloudSyncManager = CloudSyncManager(this, repository, prefs)
@@ -39,6 +41,9 @@ class SkladisceApplication : Application() {
 
         repository.onDatabaseMutated = {
             bleSyncManager.refreshPayloadAndAdvertise()
+            cloudSyncManager.onLocalDatabaseMutated()
+        }
+        repository.onExternalMergeForCloud = {
             cloudSyncManager.onLocalDatabaseMutated()
         }
 

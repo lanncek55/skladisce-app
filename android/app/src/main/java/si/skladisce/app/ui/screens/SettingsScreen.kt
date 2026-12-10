@@ -3,7 +3,12 @@ package si.skladisce.app.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +19,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
@@ -30,12 +38,15 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,14 +57,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import si.skladisce.app.BuildConfig
 import si.skladisce.app.cloud.CloudSyncState
+import si.skladisce.app.export.ShelfQrLayoutConfig
+import si.skladisce.app.export.ShelfQrLayoutHelper
 import si.skladisce.app.ui.MainViewModel
 import si.skladisce.app.ui.theme.SkladisceCard
 import si.skladisce.app.ui.theme.SkladisceColors
@@ -76,6 +92,11 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var wipeOfflineConfirm by remember { mutableStateOf("") }
     var wipeError by remember { mutableStateOf<String?>(null) }
     var isWiping by remember { mutableStateOf(false) }
+
+    var shelfQrConfig by remember { mutableStateOf(viewModel.loadShelfQrLayout()) }
+    var showShelfQrDialog by remember { mutableStateOf(false) }
+    val activeQrCount = remember(shelfQrConfig) { ShelfQrLayoutHelper.buildShelfCodes(shelfQrConfig).size }
+    val activeQrRows = remember(shelfQrConfig) { ShelfQrLayoutHelper.activeLetters(shelfQrConfig).size }
 
     val importJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -322,17 +343,33 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
         }
 
-        // 3. QR Nalepke za 48 regalov in polic
+        // 3. QR nalepke za regale (6x6 cm)
         item {
             SkladisceCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Default.QrCode2, null, tint = SkladisceColors.Primary)
-                        Text("QR nalepke za regale in police", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
+                        Text("QR nalepke za regale (6×6 cm)", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold)
                     }
-                    Text("A4 PDF dokument z QR kodami za vseh 48 regalov in polic (R1–R6 + stenski regali SZ/SS/SL1/SL2).", color = SkladisceColors.TextMuted, fontSize = 12.sp)
-                    Button(onClick = { viewModel.exportShelfQrLabelsPdf() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("📄 Prenesi QR nalepke za 48 polic (PDF)", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    Text(
+                        "60 × 60 mm PDF (A/0/0 – Z/5/5, vsaka polica na svoji strani). Izbrano: $activeQrCount nalepk ($activeQrRows vrst).",
+                        color = SkladisceColors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { showShelfQrDialog = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Nastavi regale...", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { viewModel.exportShelfQrLabels6x6Pdf(shelfQrConfig) },
+                            enabled = activeQrCount > 0,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("📄 6×6 PDF ($activeQrCount)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -558,5 +595,404 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 ) { Text(if (hasServer && !isCloudAdmin) "Zapri" else "Prekliči") }
             }
         )
+    }
+
+    if (showShelfQrDialog) {
+        ShelfQrConfigDialog(
+            initialConfig = shelfQrConfig,
+            onDismiss = { current ->
+                shelfQrConfig = ShelfQrLayoutHelper.sanitize(current)
+                viewModel.saveShelfQrLayout(shelfQrConfig)
+                showShelfQrDialog = false
+            },
+            onExportAll = { current ->
+                val clean = ShelfQrLayoutHelper.sanitize(current)
+                shelfQrConfig = clean
+                viewModel.exportShelfQrLabels6x6Pdf(clean)
+                showShelfQrDialog = false
+            },
+            onExportRow = { current, letter ->
+                val clean = ShelfQrLayoutHelper.sanitize(current)
+                shelfQrConfig = clean
+                viewModel.exportShelfQrLabels6x6Pdf(clean, onlyLetter = letter)
+            }
+        )
+    }
+}
+
+@Composable
+private fun ShelfQrConfigDialog(
+    initialConfig: ShelfQrLayoutConfig,
+    onDismiss: (ShelfQrLayoutConfig) -> Unit,
+    onExportAll: (ShelfQrLayoutConfig) -> Unit,
+    onExportRow: (ShelfQrLayoutConfig, Char) -> Unit
+) {
+    var config by remember { mutableStateOf(ShelfQrLayoutHelper.sanitize(initialConfig)) }
+    var rangeLetterFrom by remember { mutableStateOf(config.letterFrom) }
+    var rangeLetterTo by remember { mutableStateOf(config.letterTo) }
+    var rangeRackFrom by remember { mutableStateOf(config.rackFrom) }
+    var rangeRackTo by remember { mutableStateOf(config.rackTo) }
+    var rangeDefShelves by remember { mutableStateOf(config.defaultShelves) }
+
+    val allCodes = remember(config) { ShelfQrLayoutHelper.buildShelfCodes(config) }
+    val activeLetters = remember(config) { ShelfQrLayoutHelper.activeLetters(config) }
+
+    Dialog(
+        onDismissRequest = { onDismiss(config) },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = SkladisceColors.BgCard
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                // Glava
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "QR nalepke regalov (6×6 cm)",
+                            color = SkladisceColors.TextMain,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 16.sp
+                        )
+                        Text(
+                            "${allCodes.size} nalepk (${activeLetters.size} vrst) · A/0/0 – Z/5/5",
+                            color = SkladisceColors.TextMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    TextButton(onClick = { onDismiss(config) }) {
+                        Text("Zapri")
+                    }
+                }
+                HorizontalDivider(color = SkladisceColors.Border)
+
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. Hitra izbira obsega
+                    item {
+                        SkladisceCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Hitra izbira obsega", color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    CompactPickerField(
+                                        label = "Vrsta od",
+                                        currentLabel = rangeLetterFrom.toString(),
+                                        options = ShelfQrLayoutHelper.LETTERS.map { ch ->
+                                            ch.toString() to { rangeLetterFrom = ch }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    CompactPickerField(
+                                        label = "Vrsta do",
+                                        currentLabel = rangeLetterTo.toString(),
+                                        options = ShelfQrLayoutHelper.LETTERS.map { ch ->
+                                            ch.toString() to { rangeLetterTo = ch }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    CompactPickerField(
+                                        label = "Regal od",
+                                        currentLabel = rangeRackFrom.toString(),
+                                        options = ShelfQrLayoutHelper.RACKS.map { r ->
+                                            r.toString() to { rangeRackFrom = r }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    CompactPickerField(
+                                        label = "Regal do",
+                                        currentLabel = rangeRackTo.toString(),
+                                        options = ShelfQrLayoutHelper.RACKS.map { r ->
+                                            r.toString() to { rangeRackTo = r }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CompactPickerField(
+                                        label = "Polic",
+                                        currentLabel = "$rangeDefShelves pol.",
+                                        options = (1..ShelfQrLayoutHelper.MAX_SHELVES).map { n ->
+                                            "$n (0–${n - 1})" to { rangeDefShelves = n }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            config = ShelfQrLayoutHelper.applyRange(
+                                                config,
+                                                letterFrom = rangeLetterFrom,
+                                                letterTo = rangeLetterTo,
+                                                rackFrom = rangeRackFrom,
+                                                rackTo = rangeRackTo,
+                                                defaultShelves = rangeDefShelves
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1.2f)
+                                    ) {
+                                        Text("Uporabi obseg", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    TextButton(onClick = { config = ShelfQrLayoutHelper.clearAll(config) }) {
+                                        Text("Počisti", color = SkladisceColors.Danger, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Hitri vklop vrst A-Z
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Vklop / izklop vrst (A–Z):", color = SkladisceColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ShelfQrLayoutHelper.LETTERS.forEach { ch ->
+                                    val isOn = ch in activeLetters
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (isOn) Color(0x3338BDF8) else SkladisceColors.BgCardElevated)
+                                            .border(
+                                                1.dp,
+                                                if (isOn) SkladisceColors.Primary else SkladisceColors.Border,
+                                                RoundedCornerShape(8.dp)
+                                            )
+                                            .clickable { config = ShelfQrLayoutHelper.toggleLetter(config, ch) }
+                                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            ch.toString(),
+                                            color = if (isOn) SkladisceColors.Primary else SkladisceColors.TextMuted,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Posamezni regali po aktivnih vrstah
+                    if (activeLetters.isEmpty()) {
+                        item {
+                            SkladisceCard(Modifier.fillMaxWidth()) {
+                                Text(
+                                    "Nobena polica ni izbrana. Izberi obseg zgoraj ali tapni črko vrste (A–Z).",
+                                    color = SkladisceColors.TextMuted,
+                                    fontSize = 12.5.sp,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        items(activeLetters, key = { it }) { letter ->
+                            val rowCodes = ShelfQrLayoutHelper.buildShelfCodes(config, onlyLetter = letter)
+                            SkladisceCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Vrsta $letter • ${rowCodes.size} polic",
+                                            color = SkladisceColors.TextMain,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 14.sp
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            OutlinedButton(
+                                                onClick = { onExportRow(config, letter) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("PDF $letter", fontSize = 11.sp)
+                                            }
+                                            TextButton(
+                                                onClick = { config = ShelfQrLayoutHelper.withLetterAllRacks(config, letter, 0) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("✕", color = SkladisceColors.Danger, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+
+                                    // Hitri gumbi za vse aktivne regale v vrsti
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Vsi:", color = SkladisceColors.TextDim, fontSize = 11.sp, modifier = Modifier.padding(end = 4.dp))
+                                        (1..ShelfQrLayoutHelper.MAX_SHELVES).forEach { n ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(SkladisceColors.BgCardElevated)
+                                                    .border(1.dp, SkladisceColors.Border, RoundedCornerShape(6.dp))
+                                                    .clickable { config = ShelfQrLayoutHelper.withLetterAllRacks(config, letter, n) }
+                                                    .padding(vertical = 4.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("$n pol.", color = SkladisceColors.TextMain, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+
+                                    ShelfQrLayoutHelper.RACKS.forEach { rack ->
+                                        val count = ShelfQrLayoutHelper.getRackCount(config, letter, rack)
+                                        val rackCodes = ShelfQrLayoutHelper.getShelfCodesForRack(letter, rack, count)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(SkladisceColors.BgCardElevated)
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    "Regal $letter/$rack",
+                                                    color = SkladisceColors.TextMain,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.5.sp
+                                                )
+                                                Text(
+                                                    if (rackCodes.isNotEmpty()) rackCodes.joinToString(", ") else "Izključeno",
+                                                    color = if (rackCodes.isNotEmpty()) SkladisceColors.Primary else SkladisceColors.TextDim,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                (0..ShelfQrLayoutHelper.MAX_SHELVES).forEach { n ->
+                                                    val selected = count == n
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(
+                                                                when {
+                                                                    selected && n == 0 -> SkladisceColors.DangerBg
+                                                                    selected -> SkladisceColors.Primary
+                                                                    else -> SkladisceColors.BgCard
+                                                                }
+                                                            )
+                                                            .border(
+                                                                1.dp,
+                                                                when {
+                                                                    selected && n == 0 -> SkladisceColors.Danger
+                                                                    selected -> SkladisceColors.Primary
+                                                                    else -> SkladisceColors.Border
+                                                                },
+                                                                RoundedCornerShape(6.dp)
+                                                            )
+                                                            .clickable { config = ShelfQrLayoutHelper.withRackCount(config, letter, rack, n) }
+                                                            .padding(vertical = 6.dp),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Text(
+                                                            n.toString(),
+                                                            color = when {
+                                                                selected && n == 0 -> SkladisceColors.Danger
+                                                                selected -> Color.White
+                                                                else -> SkladisceColors.TextMuted
+                                                            },
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = SkladisceColors.Border)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onDismiss(config) },
+                        modifier = Modifier.weight(0.8f)
+                    ) {
+                        Text("Shrani")
+                    }
+                    Button(
+                        onClick = { onExportAll(config) },
+                        enabled = allCodes.isNotEmpty(),
+                        modifier = Modifier.weight(1.4f)
+                    ) {
+                        Text("📄 6×6 cm PDF (${allCodes.size})", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactPickerField(
+    label: String,
+    currentLabel: String,
+    options: List<Pair<String, () -> Unit>>,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(label, color = SkladisceColors.TextDim, fontSize = 9.5.sp)
+                Text(currentLabel, color = SkladisceColors.TextMain, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (text, onPick) ->
+                DropdownMenuItem(
+                    text = { Text(text) },
+                    onClick = {
+                        expanded = false
+                        onPick()
+                    }
+                )
+            }
+        }
     }
 }

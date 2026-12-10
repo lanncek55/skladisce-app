@@ -20,6 +20,7 @@ import si.skladisce.app.data.db.MovementLogEntity
 import si.skladisce.app.data.db.ReceivingSessionEntity
 import si.skladisce.app.data.db.ReplenishmentEntity
 import si.skladisce.app.data.db.StockLocationEntity
+import si.skladisce.app.data.db.TombstoneEntity
 import si.skladisce.app.data.db.WarehouseDao
 import si.skladisce.app.data.db.WarehouseEntity
 import si.skladisce.app.data.model.AuditEntry
@@ -51,6 +52,40 @@ class WarehouseRepository(
     val syncHeader: StateFlow<SyncHeaderInfo> = _syncHeader.asStateFlow()
 
     var onDatabaseMutated: ((SyncHeaderInfo) -> Unit)? = null
+    var onExternalMergeForCloud: (() -> Unit)? = null
+
+    private fun isDefaultWarehouseId(id: String): Boolean =
+        id.trim() in setOf("trgovina", "zgornje", "spodnje")
+
+    private suspend fun recordTombstone(
+        entityType: String,
+        entityId: String,
+        deletedAt: String = WarehouseBusinessLogic.isoNow(),
+        deletedBy: String = prefs.getDeviceId()
+    ) {
+        val type = entityType.trim()
+        val id = entityId.trim()
+        if (type.isEmpty() || id.isEmpty()) return
+        if (type == "warehouse" && isDefaultWarehouseId(id)) return
+        val existing = dao.getTombstone(type, id)
+        if (existing == null || parseIsoMillis(deletedAt) >= parseIsoMillis(existing.deletedAt)) {
+            dao.upsertTombstone(
+                TombstoneEntity(
+                    entityType = type.take(32),
+                    entityId = id.take(190),
+                    deletedAt = deletedAt.take(40),
+                    deletedBy = deletedBy.take(64)
+                )
+            )
+        }
+    }
+
+    private suspend fun clearTombstone(entityType: String, entityId: String) {
+        val type = entityType.trim()
+        val id = entityId.trim()
+        if (type.isEmpty() || id.isEmpty()) return
+        dao.deleteTombstone(type, id)
+    }
 
     val inventoryItems: Flow<List<InventoryItem>> =
         combine(dao.observeArticles(), dao.observeAllStocks()) { articles, stocks ->
@@ -96,6 +131,7 @@ class WarehouseRepository(
         dao.runInTransaction {
             val art = dao.getArticle(cleanSku)
                 ?: throw IllegalArgumentException("Artikel $cleanSku ne obstaja v bazi.")
+            clearTombstone("barcode", cleanCode)
             dao.upsertBarcode(
                 ArticleBarcodeEntity(
                     barcode = cleanCode,
@@ -112,7 +148,13 @@ class WarehouseRepository(
     suspend fun unpairBarcode(barcode: String) {
         val clean = barcode.trim()
         if (clean.isEmpty()) return
-        dao.deleteBarcode(clean)
+        dao.runInTransaction {
+            val ex = dao.getBarcode(clean)
+            val delMs = max(parseIsoMillis(WarehouseBusinessLogic.isoNow()), ex?.let { parseIsoMillis(it.createdAt) + 1L } ?: 0L)
+            val delAt = WarehouseBusinessLogic.formatIsoMillis(delMs)
+            dao.deleteBarcode(clean)
+            recordTombstone("barcode", clean, delAt)
+        }
         notifyMutated()
     }
 
@@ -163,6 +205,7 @@ class WarehouseRepository(
             val effectiveBoxTotal = max(max(1, boxTotal), existing?.boxTotal ?: 1)
             val resolvedName = name.trim().ifEmpty { existing?.name ?: "Artikel $cleanSku" }
 
+            clearTombstone("article", cleanSku)
             val artRecord = ArticleEntity(
                 sku = cleanSku,
                 name = resolvedName,
@@ -179,6 +222,7 @@ class WarehouseRepository(
             )
             dao.upsertArticle(artRecord)
 
+            val mergedShelfLogs = mutableListOf<Pair<StockLocationEntity, Int>>()
             for (b in 1..effectiveBoxTotal) {
                 val locList = boxes[b].orEmpty().ifEmpty {
                     listOf(ShelfLocEntry("Brez lokacije", 0, isPrimary = true, warehouse = primaryWarehouse.ifBlank { "spodnje" }))
@@ -189,42 +233,66 @@ class WarehouseRepository(
                         primaryWarehouse.ifBlank { WarehouseBusinessLogic.inferWarehouseFromShelf(shelfName) }
                     }
                     val stockId = WarehouseBusinessLogic.buildStockId(cleanSku, b, shelfName, loc.boxId)
+                    clearTombstone("stock_location", stockId)
                     val prev = dao.getStockById(stockId)
-                    val newCount = max(0, (prev?.count ?: 0) + max(0, loc.count))
-                    if (b == 1) addedQty += max(0, loc.count)
-                    dao.upsertStock(
-                        StockLocationEntity(
-                            id = stockId,
-                            sku = cleanSku,
-                            boxNum = b,
-                            shelf = shelfName,
-                            warehouse = wh,
-                            boxId = loc.boxId,
-                            count = newCount,
-                            isPrimary = loc.isPrimary || idx == 0,
-                            lastUpdated = now
-                        )
+                    val addDelta = max(0, loc.count)
+                    val newCount = max(0, (prev?.count ?: 0) + addDelta)
+                    if (b == 1) addedQty += addDelta
+                    val rowTs = WarehouseBusinessLogic.isoNow()
+                    val savedStock = StockLocationEntity(
+                        id = stockId,
+                        sku = cleanSku,
+                        boxNum = b,
+                        shelf = shelfName,
+                        warehouse = wh,
+                        boxId = loc.boxId,
+                        count = newCount,
+                        isPrimary = loc.isPrimary || idx == 0,
+                        lastUpdated = rowTs
                     )
+                    dao.upsertStock(savedStock)
+                    if (wasMerged && addDelta > 0 && loc.boxId == null) {
+                        mergedShelfLogs.add(savedStock to addDelta)
+                    }
                 }
             }
 
             val finalStocks = dao.getStocksForSku(cleanSku)
             val resultingItem = WarehouseBusinessLogic.buildInventoryItem(artRecord, finalStocks)
 
-            dao.insertLog(
-                MovementLogEntity(
-                    sku = cleanSku,
-                    itemName = resolvedName,
-                    boxNum = 1,
-                    shelf = resultingItem.primaryShelf,
-                    changeType = if (wasMerged) "in" else "create",
-                    changeAmount = addedQty,
-                    resultingQty = resultingItem.completeSets,
-                    note = if (wasMerged) "Združitev zaloge ob ponovnem vnosu" else "Začetni vnos ($effectiveBoxTotal škatel)",
-                    deviceId = prefs.getDeviceId(),
-                    timestamp = now
+            if (wasMerged && mergedShelfLogs.isNotEmpty()) {
+                for ((st, deltaAmt) in mergedShelfLogs) {
+                    dao.insertLog(
+                        MovementLogEntity(
+                            sku = cleanSku,
+                            itemName = resolvedName,
+                            boxNum = st.boxNum,
+                            shelf = st.shelf,
+                            changeType = "in",
+                            changeAmount = deltaAmt,
+                            resultingQty = st.count,
+                            note = "Združitev zaloge ob ponovnem vnosu (Šk.${st.boxNum})",
+                            deviceId = prefs.getDeviceId(),
+                            timestamp = st.lastUpdated
+                        )
+                    )
+                }
+            } else {
+                dao.insertLog(
+                    MovementLogEntity(
+                        sku = cleanSku,
+                        itemName = resolvedName,
+                        boxNum = 1,
+                        shelf = resultingItem.primaryShelf,
+                        changeType = if (wasMerged) "in" else "create",
+                        changeAmount = addedQty,
+                        resultingQty = resultingItem.completeSets,
+                        note = if (wasMerged) "Združitev zaloge ob ponovnem vnosu" else "Začetni vnos ($effectiveBoxTotal škatel)",
+                        deviceId = prefs.getDeviceId(),
+                        timestamp = now
+                    )
                 )
-            )
+            }
         }
 
         notifyMutated()
@@ -251,9 +319,11 @@ class WarehouseRepository(
         val now = WarehouseBusinessLogic.isoNow()
 
         dao.runInTransaction {
+            clearTombstone("article", cleanSku)
+            val artName = name.trim().ifEmpty { "Artikel $cleanSku" }
             val artRecord = ArticleEntity(
                 sku = cleanSku,
-                name = name.trim().ifEmpty { "Artikel $cleanSku" },
+                name = artName,
                 category = category.trim().ifEmpty { "Splošno" },
                 boxTotal = effectiveBoxTotal,
                 minQuantity = max(0, minQuantity),
@@ -267,9 +337,11 @@ class WarehouseRepository(
             )
             dao.upsertArticle(artRecord)
 
-            // Ohranimo morebitne vrstice iz mešanih škatel, prepišemo navadne police
-            val existingStocks = dao.getStocksForSku(cleanSku)
-            existingStocks.filter { it.boxId == null }.forEach { dao.deleteStockById(it.id) }
+            // Ohranimo vrstice iz mešanih škatel; odstranjene navadne police dobijo tombstone, da se ne povrnejo s strežnika
+            val existingById = dao.getStocksForSku(cleanSku)
+                .filter { it.boxId == null }
+                .associateBy { it.id }
+            val keptIds = mutableSetOf<String>()
 
             for (b in 1..effectiveBoxTotal) {
                 val locList = boxes[b].orEmpty().ifEmpty {
@@ -281,6 +353,15 @@ class WarehouseRepository(
                         primaryWarehouse.ifBlank { WarehouseBusinessLogic.inferWarehouseFromShelf(shelfName) }
                     }
                     val stockId = WarehouseBusinessLogic.buildStockId(cleanSku, b, shelfName, null)
+                    keptIds.add(stockId)
+                    clearTombstone("stock_location", stockId)
+
+                    val prev = existingById[stockId]
+                    val newCount = max(0, loc.count)
+                    val newPrimary = loc.isPrimary || idx == 0
+                    val changed = prev == null || prev.count != newCount || prev.warehouse != wh || prev.isPrimary != newPrimary
+                    val rowTs = if (changed) WarehouseBusinessLogic.isoNow() else prev!!.lastUpdated
+
                     dao.upsertStock(
                         StockLocationEntity(
                             id = stockId,
@@ -289,11 +370,54 @@ class WarehouseRepository(
                             shelf = shelfName,
                             warehouse = wh,
                             boxId = null,
-                            count = max(0, loc.count),
-                            isPrimary = loc.isPrimary || idx == 0,
-                            lastUpdated = now
+                            count = newCount,
+                            isPrimary = newPrimary,
+                            lastUpdated = rowTs
                         )
                     )
+
+                    if (prev == null || prev.count != newCount) {
+                        val diff = newCount - (prev?.count ?: 0)
+                        dao.insertLog(
+                            MovementLogEntity(
+                                sku = cleanSku,
+                                itemName = artName,
+                                boxNum = b,
+                                shelf = shelfName,
+                                changeType = "adjust",
+                                changeAmount = diff,
+                                resultingQty = newCount,
+                                note = "Ročno urejanje artikla (${prev?.count ?: 0} ➔ $newCount)",
+                                deviceId = prefs.getDeviceId(),
+                                timestamp = rowTs
+                            )
+                        )
+                    }
+                }
+            }
+
+            val delTsBase = parseIsoMillis(WarehouseBusinessLogic.isoNow())
+            for ((oldId, oldLoc) in existingById) {
+                if (!keptIds.contains(oldId)) {
+                    val delTs = WarehouseBusinessLogic.formatIsoMillis(max(delTsBase, parseIsoMillis(oldLoc.lastUpdated) + 1L))
+                    dao.deleteStockById(oldId)
+                    recordTombstone("stock_location", oldId, delTs)
+                    if (oldLoc.count > 0) {
+                        dao.insertLog(
+                            MovementLogEntity(
+                                sku = cleanSku,
+                                itemName = artName,
+                                boxNum = oldLoc.boxNum,
+                                shelf = oldLoc.shelf,
+                                changeType = "adjust",
+                                changeAmount = -oldLoc.count,
+                                resultingQty = 0,
+                                note = "Odstranjena polica ob urejanju artikla (${oldLoc.shelf})",
+                                deviceId = prefs.getDeviceId(),
+                                timestamp = delTs
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -302,9 +426,26 @@ class WarehouseRepository(
 
     suspend fun deleteItem(sku: String) {
         val cleanSku = sku.trim()
-        val now = WarehouseBusinessLogic.isoNow()
         dao.runInTransaction {
             val art = dao.getArticle(cleanSku)
+            val stocks = dao.getStocksForSku(cleanSku)
+            val barcodes = dao.getBarcodesForSku(cleanSku)
+            val reps = dao.getReplenishmentsForSku(cleanSku)
+
+            var maxMs = max(parseIsoMillis(WarehouseBusinessLogic.isoNow()), art?.let { parseIsoMillis(it.lastUpdated) + 1L } ?: 0L)
+            stocks.forEach { maxMs = max(maxMs, parseIsoMillis(it.lastUpdated) + 1L) }
+            barcodes.forEach { maxMs = max(maxMs, parseIsoMillis(it.createdAt) + 1L) }
+            reps.forEach { maxMs = max(maxMs, max(parseIsoMillis(it.createdAt), parseIsoMillis(it.completedAt.orEmpty())) + 1L) }
+            val delAt = WarehouseBusinessLogic.formatIsoMillis(maxMs)
+
+            recordTombstone("article", cleanSku, delAt)
+            stocks.forEach { st -> recordTombstone("stock_location", st.id, delAt) }
+            barcodes.forEach { bc -> recordTombstone("barcode", bc.barcode, delAt) }
+            reps.forEach { rep ->
+                val repUid = WarehouseBusinessLogic.canonicalRepSyncUid(rep.syncUid, cleanSku, rep.targetShelf, rep.createdAt)
+                recordTombstone("replenishment", repUid, delAt)
+            }
+
             if (art != null) {
                 dao.insertLog(
                     MovementLogEntity(
@@ -315,13 +456,14 @@ class WarehouseRepository(
                         resultingQty = 0,
                         note = "Izbris artikla iz zaloge",
                         deviceId = prefs.getDeviceId(),
-                        timestamp = now
+                        timestamp = delAt
                     )
                 )
                 dao.deleteArticle(cleanSku)
             }
             dao.deleteStocksForSku(cleanSku)
             dao.deleteBarcodesForSku(cleanSku)
+            dao.deleteReplenishmentsForSku(cleanSku)
         }
         notifyMutated()
     }
@@ -357,7 +499,7 @@ class WarehouseRepository(
                 require(delta > 0) { "Artikel s šifro $cleanSku ne obstaja." }
                 val newTotal = max(boxTotalIfNew, bNum)
                 val targetWh = resolvedWh.ifEmpty { "spodnje" }
-                val targetShelf = resolvedShelf.ifEmpty { "A0/0" }
+                clearTombstone("article", cleanSku)
                 art = ArticleEntity(
                     sku = cleanSku,
                     name = fallbackName.trim().ifEmpty { "Artikel $cleanSku" },
@@ -369,6 +511,7 @@ class WarehouseRepository(
                 )
                 dao.upsertArticle(art!!)
             } else if (bNum > art!!.boxTotal) {
+                clearTombstone("article", cleanSku)
                 art = art!!.copy(boxTotal = bNum, lastUpdated = now)
                 dao.upsertArticle(art!!)
             }
@@ -423,7 +566,12 @@ class WarehouseRepository(
                 }
             }
 
+            val boxTag = if (art!!.boxTotal > 1) " (Šk. $bNum/${art!!.boxTotal} @ $resolvedShelf)" else " (@ $resolvedShelf)"
+            val baseNote = note.ifBlank { if (delta >= 0) "Prevzem škatle" else "Izdaja škatle" }
+
             if (delta >= 0) {
+                clearTombstone("article", cleanSku)
+                clearTombstone("stock_location", targetStock.id)
                 val updated = targetStock.copy(
                     count = targetStock.count + delta,
                     warehouse = resolvedWh.ifEmpty { targetStock.warehouse },
@@ -432,48 +580,86 @@ class WarehouseRepository(
                 dao.upsertStock(updated)
                 val idx = allStocks.indexOfFirst { it.id == targetStock.id }
                 if (idx >= 0) allStocks[idx] = updated else allStocks.add(updated)
+
+                val updatedItem = WarehouseBusinessLogic.buildInventoryItem(art!!, allStocks)
+                resultingItem = updatedItem
+                dao.insertLog(
+                    MovementLogEntity(
+                        sku = cleanSku,
+                        itemName = art!!.name,
+                        boxNum = bNum,
+                        shelf = resolvedShelf,
+                        changeType = type,
+                        changeAmount = delta,
+                        resultingQty = updatedItem.completeSets,
+                        note = baseNote + boxTag,
+                        deviceId = prefs.getDeviceId(),
+                        timestamp = now
+                    )
+                )
             } else {
                 var toRemove = -delta
                 val updatedMainCount = max(0, targetStock.count - toRemove)
+                val mainTaken = targetStock.count - updatedMainCount
                 toRemove = max(0, toRemove - targetStock.count)
-                val updatedMain = targetStock.copy(count = updatedMainCount, lastUpdated = now)
+                val mainTs = WarehouseBusinessLogic.isoNow()
+                val updatedMain = targetStock.copy(count = updatedMainCount, lastUpdated = mainTs)
                 dao.upsertStock(updatedMain)
                 val mainIdx = allStocks.indexOfFirst { it.id == targetStock.id }
                 if (mainIdx >= 0) allStocks[mainIdx] = updatedMain
 
+                val overflowPicks = mutableListOf<Triple<StockLocationEntity, Int, String>>()
                 if (toRemove > 0) {
                     for (other in boxStocks) {
                         if (other.id != targetStock.id && other.count > 0 && toRemove > 0) {
                             val take = min(other.count, toRemove)
                             toRemove -= take
-                            val updOther = other.copy(count = other.count - take, lastUpdated = now)
+                            val pickTs = WarehouseBusinessLogic.isoNow()
+                            val updOther = other.copy(count = other.count - take, lastUpdated = pickTs)
                             dao.upsertStock(updOther)
                             val oIdx = allStocks.indexOfFirst { it.id == other.id }
                             if (oIdx >= 0) allStocks[oIdx] = updOther
+                            overflowPicks.add(Triple(updOther, take, pickTs))
                         }
                     }
                 }
+
+                val updatedItem = WarehouseBusinessLogic.buildInventoryItem(art!!, allStocks)
+                resultingItem = updatedItem
+
+                if (mainTaken > 0 || overflowPicks.isEmpty()) {
+                    dao.insertLog(
+                        MovementLogEntity(
+                            sku = cleanSku,
+                            itemName = art!!.name,
+                            boxNum = bNum,
+                            shelf = resolvedShelf,
+                            changeType = type,
+                            changeAmount = -mainTaken,
+                            resultingQty = updatedMainCount,
+                            note = baseNote + boxTag,
+                            deviceId = prefs.getDeviceId(),
+                            timestamp = mainTs
+                        )
+                    )
+                }
+                for ((updOther, take, pickTs) in overflowPicks) {
+                    dao.insertLog(
+                        MovementLogEntity(
+                            sku = cleanSku,
+                            itemName = art!!.name,
+                            boxNum = bNum,
+                            shelf = updOther.shelf,
+                            changeType = type,
+                            changeAmount = -take,
+                            resultingQty = updOther.count,
+                            note = "$baseNote (Šk. $bNum/${art!!.boxTotal} @ ${updOther.shelf})",
+                            deviceId = prefs.getDeviceId(),
+                            timestamp = pickTs
+                        )
+                    )
+                }
             }
-
-            val updatedItem = WarehouseBusinessLogic.buildInventoryItem(art!!, allStocks)
-            resultingItem = updatedItem
-
-            val boxTag = if (art!!.boxTotal > 1) " (Šk. $bNum/${art!!.boxTotal} @ $resolvedShelf)" else " (@ $resolvedShelf)"
-            val baseNote = note.ifBlank { if (delta >= 0) "Prevzem škatle" else "Izdaja škatle" }
-            dao.insertLog(
-                MovementLogEntity(
-                    sku = cleanSku,
-                    itemName = art!!.name,
-                    boxNum = bNum,
-                    shelf = resolvedShelf,
-                    changeType = type,
-                    changeAmount = delta,
-                    resultingQty = updatedItem.completeSets,
-                    note = baseNote + boxTag,
-                    deviceId = prefs.getDeviceId(),
-                    timestamp = now
-                )
-            )
 
             // Če je aktivna seja prevzema pošiljke in gre za prevzem (+):
             if (delta > 0) {
@@ -560,10 +746,14 @@ class WarehouseRepository(
             entries = entries
         ).completedFromOld
 
+        val totalBoxesCount = entries.sumOf { max(0, it.count) }
+        val uniqueSkuCount = entries.map { it.sku.trim() }.filter { it.isNotEmpty() }.distinct().size
         dao.upsertReceivingSession(
             sessionEntity.copy(
                 initialStockJson = gson.toJson(initMap),
-                entriesJson = gson.toJson(entries)
+                entriesJson = gson.toJson(entries),
+                totalBoxes = totalBoxesCount,
+                uniqueSkusCount = uniqueSkuCount
             )
         )
 
@@ -576,13 +766,13 @@ class WarehouseRepository(
     suspend fun issueCompleteItem(sku: String, qty: Int = 1, note: String = "") {
         val cleanSku = sku.trim()
         val issueQty = max(1, qty)
-        val now = WarehouseBusinessLogic.isoNow()
 
         dao.runInTransaction {
             val art = dao.getArticle(cleanSku) ?: throw IllegalArgumentException("Artikel s šifro $cleanSku ne obstaja.")
             val boxTotal = max(1, art.boxTotal)
             val stocks = dao.getStocksForSku(cleanSku).toMutableList()
-            val pickDetails = mutableListOf<String>()
+            val baseNote = note.ifBlank { "Izdaja po računu" }
+            val pickEvents = mutableListOf<Triple<StockLocationEntity, Int, String>>()
 
             for (b in 1..boxTotal) {
                 var remaining = issueQty
@@ -591,28 +781,32 @@ class WarehouseRepository(
                     if (s.boxNum == b && s.count > 0 && remaining > 0) {
                         val take = min(s.count, remaining)
                         remaining -= take
-                        val updated = s.copy(count = s.count - take, lastUpdated = now)
+                        val ts = WarehouseBusinessLogic.isoNow()
+                        val updated = s.copy(count = s.count - take, lastUpdated = ts)
                         stocks[i] = updated
                         dao.upsertStock(updated)
-                        pickDetails.add("Šk.$b: ${take}x iz ${s.shelf}")
+                        pickEvents.add(Triple(updated, take, ts))
                     }
                 }
             }
 
             val updatedItem = WarehouseBusinessLogic.buildInventoryItem(art, stocks)
-            val baseNote = note.ifBlank { "Izdaja po računu" }
-            dao.insertLog(
-                MovementLogEntity(
-                    sku = cleanSku,
-                    itemName = art.name,
-                    changeType = "out",
-                    changeAmount = -issueQty,
-                    resultingQty = updatedItem.completeSets,
-                    note = "$baseNote (-${issueQty}x garnitura [${pickDetails.joinToString(", ")}], preostalo: ${updatedItem.completeSets})",
-                    deviceId = prefs.getDeviceId(),
-                    timestamp = now
+            for ((upd, take, ts) in pickEvents) {
+                dao.insertLog(
+                    MovementLogEntity(
+                        sku = cleanSku,
+                        itemName = art.name,
+                        boxNum = upd.boxNum,
+                        shelf = upd.shelf,
+                        changeType = "out",
+                        changeAmount = -take,
+                        resultingQty = upd.count,
+                        note = "$baseNote – Šk.${upd.boxNum}/$boxTotal iz ${upd.shelf} (-${take}x, kompletov preostalo: ${updatedItem.completeSets})",
+                        deviceId = prefs.getDeviceId(),
+                        timestamp = ts
+                    )
                 )
-            )
+            }
         }
         notifyMutated()
     }
@@ -633,7 +827,8 @@ class WarehouseRepository(
         require(fromS.isNotEmpty() && toS.isNotEmpty()) { "Izvorna in ciljna lokacija sta obvezni." }
         require(!fromS.equals(toS, ignoreCase = true)) { "Izvorna in ciljna lokacija ne moreta biti enaki." }
 
-        val now = WarehouseBusinessLogic.isoNow()
+        val tOut = WarehouseBusinessLogic.isoNow()
+        val tIn = WarehouseBusinessLogic.isoNow()
         dao.runInTransaction {
             val art = dao.getArticle(cleanSku) ?: throw IllegalArgumentException("Artikel s šifro $cleanSku ne obstaja.")
             val stocks = dao.getStocksForSku(cleanSku)
@@ -644,11 +839,20 @@ class WarehouseRepository(
                 throw IllegalStateException("Na lokaciji \"$fromS\" ni dovolj zaloge (na voljo: ${fromLoc.count}, zahtevano: $moveQty).")
             }
 
-            dao.upsertStock(fromLoc.copy(count = fromLoc.count - moveQty, lastUpdated = now))
+            val srcAfter = fromLoc.count - moveQty
+            dao.upsertStock(fromLoc.copy(count = srcAfter, lastUpdated = tOut))
 
             val toId = WarehouseBusinessLogic.buildStockId(cleanSku, bNum, toS)
+            clearTombstone("stock_location", toId)
             val existingDest = dao.getStockById(toId)
-            val toWh = existingDest?.warehouse ?: fromLoc.warehouse
+            val inferredDestWh = WarehouseBusinessLogic.inferWarehouseFromShelf(toS)
+            val toWh = existingDest?.warehouse ?: when {
+                inferredDestWh == "trgovina" -> "trgovina"
+                fromLoc.warehouse != "trgovina" -> fromLoc.warehouse
+                art.primaryWarehouse.isNotBlank() && art.primaryWarehouse != "trgovina" -> art.primaryWarehouse
+                else -> "zgornje"
+            }
+            val destAfter = (existingDest?.count ?: 0) + moveQty
             dao.upsertStock(
                 StockLocationEntity(
                     id = toId,
@@ -656,25 +860,40 @@ class WarehouseRepository(
                     boxNum = bNum,
                     shelf = toS,
                     warehouse = toWh,
-                    count = (existingDest?.count ?: 0) + moveQty,
+                    count = destAfter,
                     isPrimary = existingDest?.isPrimary ?: false,
-                    lastUpdated = now
+                    lastUpdated = tIn
                 )
             )
 
             val baseNote = note.ifBlank { "Premestitev med regali" }
+            val fullNote = "$baseNote (${moveQty}x Šk.$bNum: $fromS ➔ $toS)"
             dao.insertLog(
                 MovementLogEntity(
                     sku = cleanSku,
                     itemName = art.name,
                     boxNum = bNum,
-                    shelf = "$fromS ➔ $toS",
-                    changeType = "adjust",
-                    changeAmount = 0,
-                    resultingQty = 0,
-                    note = "$baseNote (${moveQty}x Šk.$bNum iz $fromS na $toS)",
+                    shelf = fromS,
+                    changeType = "out",
+                    changeAmount = -moveQty,
+                    resultingQty = srcAfter,
+                    note = fullNote,
                     deviceId = prefs.getDeviceId(),
-                    timestamp = now
+                    timestamp = tOut
+                )
+            )
+            dao.insertLog(
+                MovementLogEntity(
+                    sku = cleanSku,
+                    itemName = art.name,
+                    boxNum = bNum,
+                    shelf = toS,
+                    changeType = "in",
+                    changeAmount = moveQty,
+                    resultingQty = destAfter,
+                    note = fullNote,
+                    deviceId = prefs.getDeviceId(),
+                    timestamp = tIn
                 )
             )
         }
@@ -706,7 +925,9 @@ class WarehouseRepository(
         dao.runInTransaction {
             for (entry in countedChanged) {
                 val stockId = WarehouseBusinessLogic.buildStockId(entry.sku, entry.boxNum, entry.shelf)
+                clearTombstone("stock_location", stockId)
                 val existing = dao.getStockById(stockId)
+                val rowTs = WarehouseBusinessLogic.isoNow()
                 dao.upsertStock(
                     StockLocationEntity(
                         id = stockId,
@@ -716,7 +937,7 @@ class WarehouseRepository(
                         warehouse = existing?.warehouse ?: entry.warehouse,
                         count = max(0, entry.countedQty),
                         isPrimary = existing?.isPrimary ?: true,
-                        lastUpdated = now
+                        lastUpdated = rowTs
                     )
                 )
                 val sign = if (entry.diff > 0) "+${entry.diff}" else "${entry.diff}"
@@ -731,7 +952,7 @@ class WarehouseRepository(
                         resultingQty = max(0, entry.countedQty),
                         note = "Inventurna izravnava (knjižno: ${entry.bookQty}, prešteto: ${entry.countedQty}, razlika: $sign)",
                         deviceId = prefs.getDeviceId(),
-                        timestamp = now
+                        timestamp = rowTs
                     )
                 )
             }
@@ -765,7 +986,9 @@ class WarehouseRepository(
 
         dao.runInTransaction {
             val prevBox = dao.getMixedBox(boxId)
+            val prevStocks = dao.getStocksForMixedBox(boxId)
             dao.deleteStocksForMixedBox(boxId)
+            clearTombstone("mixed_box", boxId)
 
             val aggregated = items.groupBy { it.sku.trim() }.map { (s, list) ->
                 MixedBoxItem(
@@ -775,8 +998,11 @@ class WarehouseRepository(
                 )
             }
 
+            val keptStockIds = mutableSetOf<String>()
             for (it in aggregated) {
                 val stockId = WarehouseBusinessLogic.buildStockId(it.sku, 1, cleanShelf, boxId)
+                keptStockIds.add(stockId)
+                clearTombstone("stock_location", stockId)
                 dao.upsertStock(
                     StockLocationEntity(
                         id = stockId,
@@ -792,6 +1018,7 @@ class WarehouseRepository(
                 )
 
                 if (dao.getArticle(it.sku) == null) {
+                    clearTombstone("article", it.sku)
                     dao.upsertArticle(
                         ArticleEntity(
                             sku = it.sku,
@@ -805,6 +1032,11 @@ class WarehouseRepository(
                             lastUpdated = now
                         )
                     )
+                }
+            }
+            for (prevSt in prevStocks) {
+                if (!keptStockIds.contains(prevSt.id)) {
+                    recordTombstone("stock_location", prevSt.id, now)
                 }
             }
 
@@ -849,15 +1081,24 @@ class WarehouseRepository(
 
     suspend fun unpackAndDeleteMixedBox(boxId: String) {
         val cleanId = boxId.trim()
-        val now = WarehouseBusinessLogic.isoNow()
         dao.runInTransaction {
             val box = dao.getMixedBox(cleanId)
             val boxStocks = dao.getStocksForMixedBox(cleanId)
-            // Razpakiraj nazaj na posamične kose na isti regal (kot navaja NAVODILA.md), nato zbriši mixed_box zapis
+            var maxMs = max(
+                parseIsoMillis(WarehouseBusinessLogic.isoNow()),
+                box?.let { max(parseIsoMillis(it.updatedAt), parseIsoMillis(it.createdAt)) + 1L } ?: 0L
+            )
+            boxStocks.forEach { maxMs = max(maxMs, parseIsoMillis(it.lastUpdated) + 1L) }
+            val delAt = WarehouseBusinessLogic.formatIsoMillis(maxMs)
+            // Razpakiraj nazaj na posamične kose na isti regal (kot navaja NAVODILA.md), nato zabeleži tombstone
             for (st in boxStocks) {
                 dao.deleteStockById(st.id)
+                recordTombstone("stock_location", st.id, delAt)
                 val looseId = WarehouseBusinessLogic.buildStockId(st.sku, 1, st.shelf, null)
+                clearTombstone("stock_location", looseId)
                 val existingLoose = dao.getStockById(looseId)
+                val newLooseCount = (existingLoose?.count ?: 0) + st.count
+                val tsIn = WarehouseBusinessLogic.isoNow()
                 dao.upsertStock(
                     StockLocationEntity(
                         id = looseId,
@@ -866,13 +1107,31 @@ class WarehouseRepository(
                         shelf = st.shelf,
                         warehouse = st.warehouse,
                         boxId = null,
-                        count = (existingLoose?.count ?: 0) + st.count,
+                        count = newLooseCount,
                         isPrimary = existingLoose?.isPrimary ?: true,
-                        lastUpdated = now
+                        lastUpdated = tsIn
                     )
                 )
+                if (st.count > 0) {
+                    val artName = dao.getArticle(st.sku)?.name ?: st.sku
+                    dao.insertLog(
+                        MovementLogEntity(
+                            sku = st.sku,
+                            itemName = artName,
+                            boxNum = 1,
+                            shelf = st.shelf,
+                            changeType = "in",
+                            changeAmount = st.count,
+                            resultingQty = newLooseCount,
+                            note = "Razpakiranje mešane škatle #${box?.boxNumber ?: cleanId}",
+                            deviceId = prefs.getDeviceId(),
+                            timestamp = tsIn
+                        )
+                    )
+                }
             }
             dao.deleteMixedBox(cleanId)
+            recordTombstone("mixed_box", cleanId, delAt)
             dao.insertLog(
                 MovementLogEntity(
                     sku = "BOX-$cleanId",
@@ -884,7 +1143,7 @@ class WarehouseRepository(
                     resultingQty = 0,
                     note = "Razpakiranje mešane škatle #$cleanId na posamične kose",
                     deviceId = prefs.getDeviceId(),
-                    timestamp = now
+                    timestamp = delAt
                 )
             )
         }
@@ -925,6 +1184,7 @@ class WarehouseRepository(
                 .ifBlank { art?.shelfLocation.orEmpty() }
                 .ifBlank { "Prodajne police" }
 
+            val syncUid = "rep_${prefs.getDeviceId()}_${System.currentTimeMillis()}_${Random.nextInt(1000, 9999)}"
             dao.upsertReplenishment(
                 ReplenishmentEntity(
                     sku = cleanSku,
@@ -936,7 +1196,8 @@ class WarehouseRepository(
                     sourceLocation = best?.shelf ?: "Ni zaloge v skladišču",
                     boxId = best?.boxId,
                     status = "pending",
-                    createdAt = now
+                    createdAt = now,
+                    syncUid = syncUid
                 )
             )
         }
@@ -944,10 +1205,11 @@ class WarehouseRepository(
     }
 
     suspend fun completeReplenishmentItem(repId: Long, transferQty: Int? = null) {
-        val now = WarehouseBusinessLogic.isoNow()
         dao.runInTransaction {
             val item = dao.getReplenishmentById(repId) ?: throw IllegalArgumentException("Postavka ne obstaja.")
+            if (item.status == "completed") return@runInTransaction
             val qtyToTransfer = transferQty?.let { max(1, it) } ?: max(1, item.neededQty)
+            val targetShelf = item.targetShelf.ifBlank { "Prodajne police" }
 
             val stocks = dao.getStocksForSku(item.sku)
             var remaining = qtyToTransfer
@@ -955,13 +1217,31 @@ class WarehouseRepository(
                 if (st.warehouse != "trgovina" && st.count > 0 && remaining > 0) {
                     val deduct = min(st.count, remaining)
                     remaining -= deduct
-                    dao.upsertStock(st.copy(count = st.count - deduct, lastUpdated = now))
+                    val newSrc = st.count - deduct
+                    val tsOut = WarehouseBusinessLogic.isoNow()
+                    dao.upsertStock(st.copy(count = newSrc, lastUpdated = tsOut))
+                    dao.insertLog(
+                        MovementLogEntity(
+                            sku = item.sku,
+                            itemName = item.name,
+                            boxNum = st.boxNum,
+                            shelf = st.shelf,
+                            changeType = "out",
+                            changeAmount = -deduct,
+                            resultingQty = newSrc,
+                            note = "Dopolnitev police (${st.shelf} ➔ $targetShelf, -$deduct kos)",
+                            deviceId = prefs.getDeviceId(),
+                            timestamp = tsOut
+                        )
+                    )
                 }
             }
 
-            val targetShelf = item.targetShelf.ifBlank { "Prodajne police" }
-            val storeLocId = "${item.sku}_b1_${targetShelf}_trgovina"
+            val storeLocId = WarehouseBusinessLogic.buildStockId(item.sku, 1, targetShelf)
+            clearTombstone("stock_location", storeLocId)
             val storeLoc = dao.getStockById(storeLocId)
+            val newStoreCount = (storeLoc?.count ?: 0) + qtyToTransfer
+            val tsIn = WarehouseBusinessLogic.isoNow()
             dao.upsertStock(
                 StockLocationEntity(
                     id = storeLocId,
@@ -970,9 +1250,24 @@ class WarehouseRepository(
                     shelf = targetShelf,
                     warehouse = "trgovina",
                     boxId = null,
-                    count = (storeLoc?.count ?: 0) + qtyToTransfer,
+                    count = newStoreCount,
                     isPrimary = true,
-                    lastUpdated = now
+                    lastUpdated = tsIn
+                )
+            )
+
+            dao.insertLog(
+                MovementLogEntity(
+                    sku = item.sku,
+                    itemName = item.name,
+                    boxNum = 1,
+                    shelf = targetShelf,
+                    changeType = "in",
+                    changeAmount = qtyToTransfer,
+                    resultingQty = newStoreCount,
+                    note = "Dopolnitev police v prodajalni (+$qtyToTransfer kos)",
+                    deviceId = prefs.getDeviceId(),
+                    timestamp = tsIn
                 )
             )
 
@@ -980,23 +1275,7 @@ class WarehouseRepository(
                 item.copy(
                     status = "completed",
                     transferredQty = qtyToTransfer,
-                    completedAt = now
-                )
-            )
-
-            val srcLabel = if (item.warehouse == "zgornje") "Zgornje skl." else "Spodnje skl."
-            dao.insertLog(
-                MovementLogEntity(
-                    sku = item.sku,
-                    itemName = item.name,
-                    boxNum = 1,
-                    shelf = "Prenos: $srcLabel (${item.sourceLocation}) ➔ $targetShelf",
-                    changeType = "replenish_shelf",
-                    changeAmount = qtyToTransfer,
-                    resultingQty = (storeLoc?.count ?: 0) + qtyToTransfer,
-                    note = "Dopolnitev police v prodajalni (+$qtyToTransfer kos)",
-                    deviceId = prefs.getDeviceId(),
-                    timestamp = now
+                    completedAt = WarehouseBusinessLogic.isoNow()
                 )
             )
         }
@@ -1004,12 +1283,34 @@ class WarehouseRepository(
     }
 
     suspend fun removeReplenishmentItem(repId: Long) {
-        dao.deleteReplenishment(repId)
+        val baseMs = parseIsoMillis(WarehouseBusinessLogic.isoNow())
+        dao.runInTransaction {
+            val item = dao.getReplenishmentById(repId)
+            if (item != null) {
+                val repUid = WarehouseBusinessLogic.canonicalRepSyncUid(item.syncUid, item.sku, item.targetShelf, item.createdAt)
+                val delAt = WarehouseBusinessLogic.formatIsoMillis(
+                    max(baseMs, max(parseIsoMillis(item.createdAt), parseIsoMillis(item.completedAt.orEmpty())) + 1L)
+                )
+                recordTombstone("replenishment", repUid, delAt)
+            }
+            dao.deleteReplenishment(repId)
+        }
         notifyMutated()
     }
 
     suspend fun clearCompletedReplenishments() {
-        dao.clearCompletedReplenishments()
+        val baseMs = parseIsoMillis(WarehouseBusinessLogic.isoNow())
+        dao.runInTransaction {
+            val completed = dao.getAllReplenishments().filter { it.status == "completed" }
+            for (item in completed) {
+                val repUid = WarehouseBusinessLogic.canonicalRepSyncUid(item.syncUid, item.sku, item.targetShelf, item.createdAt)
+                val delAt = WarehouseBusinessLogic.formatIsoMillis(
+                    max(baseMs, max(parseIsoMillis(item.createdAt), parseIsoMillis(item.completedAt.orEmpty())) + 1L)
+                )
+                recordTombstone("replenishment", repUid, delAt)
+            }
+            dao.clearCompletedReplenishments()
+        }
         notifyMutated()
     }
 
@@ -1039,6 +1340,7 @@ class WarehouseRepository(
         val active = dao.getActiveReceivingSession() ?: return
         dao.upsertReceivingSession(active.copy(warehouse = warehouse))
         if (warehouse != "all") prefs.activeScannerWarehouse = warehouse
+        notifyMutated()
     }
 
     suspend fun finishReceivingSession(): ReceivingSessionModel? {
@@ -1075,29 +1377,57 @@ class WarehouseRepository(
     }
 
     suspend fun deleteArchivedReceivingSession(id: String) {
-        dao.deleteReceivingSession(id)
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) return
+        val baseMs = parseIsoMillis(WarehouseBusinessLogic.isoNow())
+        dao.runInTransaction {
+            val ex = dao.getReceivingSessionById(cleanId)
+            val delAt = WarehouseBusinessLogic.formatIsoMillis(
+                max(baseMs, ex?.let { max(parseIsoMillis(it.startedAt), parseIsoMillis(it.finishedAt.orEmpty())) + 1L } ?: 0L)
+            )
+            dao.deleteReceivingSession(cleanId)
+            recordTombstone("receiving_session", cleanId, delAt)
+        }
+        notifyMutated()
     }
 
     // --- SKLADIŠČA & ORODJA ---
     suspend fun saveWarehouse(name: String, isStore: Boolean = false) {
         val cleanName = name.trim()
         require(cleanName.isNotEmpty()) { "Naziv skladišča je obvezen." }
-        dao.upsertWarehouse(
-            WarehouseEntity(
-                id = "wh_${System.currentTimeMillis()}",
-                name = cleanName,
-                isStore = isStore,
-                isDefault = false,
-                colorHex = if (isStore) "#38bdf8" else "#a78bfa"
+        val whId = "wh_${System.currentTimeMillis()}"
+        val now = WarehouseBusinessLogic.isoNow()
+        dao.runInTransaction {
+            clearTombstone("warehouse", whId)
+            dao.upsertWarehouse(
+                WarehouseEntity(
+                    id = whId,
+                    name = cleanName,
+                    isStore = isStore,
+                    isDefault = false,
+                    colorHex = if (isStore) "#38bdf8" else "#a78bfa",
+                    updatedAt = now
+                )
             )
-        )
+        }
+        notifyMutated()
     }
 
     suspend fun deleteWarehouse(id: String) {
-        if (id in listOf("trgovina", "zgornje", "spodnje")) {
+        val cleanId = id.trim()
+        if (cleanId in listOf("trgovina", "zgornje", "spodnje")) {
             throw IllegalArgumentException("Privzetih skladišč ni mogoče izbrisati.")
         }
-        dao.deleteWarehouse(id)
+        val baseMs = parseIsoMillis(WarehouseBusinessLogic.isoNow())
+        dao.runInTransaction {
+            val ex = dao.getAllWarehouses().firstOrNull { it.id == cleanId }
+            val delAt = WarehouseBusinessLogic.formatIsoMillis(
+                max(baseMs, ex?.let { parseIsoMillis(it.updatedAt) + 1L } ?: 0L)
+            )
+            dao.deleteWarehouse(cleanId)
+            recordTombstone("warehouse", cleanId, delAt)
+        }
+        notifyMutated()
     }
 
     suspend fun clearLogs() {
@@ -1113,6 +1443,7 @@ class WarehouseRepository(
             dao.clearMixedBoxes()
             dao.clearReplenishments()
             dao.clearReceivingSessions()
+            dao.clearTombstones()
             DemoCatalogSeeder.ensureDefaultWarehouses(dao)
         }
         if (!wipeTimestamp.isNullOrBlank()) {
@@ -1140,8 +1471,31 @@ class WarehouseRepository(
                     mergedCount += group.size - 1
                     val primary = group.firstOrNull { it.isPrimary } ?: group.first()
                     val sum = group.sumOf { max(0, it.count) }
-                    for (g in group) dao.deleteStockById(g.id)
+                    for (g in group) {
+                        dao.deleteStockById(g.id)
+                        if (g.id != primary.id) {
+                            recordTombstone("stock_location", g.id, now)
+                        }
+                    }
+                    clearTombstone("stock_location", primary.id)
                     dao.upsertStock(primary.copy(count = sum, lastUpdated = now))
+                    if (primary.boxId == null) {
+                        val artName = dao.getArticle(primary.sku)?.name ?: primary.sku
+                        dao.insertLog(
+                            MovementLogEntity(
+                                sku = primary.sku,
+                                itemName = artName,
+                                boxNum = primary.boxNum,
+                                shelf = primary.shelf,
+                                changeType = "adjust",
+                                changeAmount = 0,
+                                resultingQty = sum,
+                                note = "Združitev podvojenih zalog na polici ${primary.shelf} ($sum kos)",
+                                deviceId = prefs.getDeviceId(),
+                                timestamp = now
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -1223,7 +1577,9 @@ class WarehouseRepository(
         val repArr = JsonArray()
         for (r in reps) {
             val obj = JsonObject()
+            val syncUid = WarehouseBusinessLogic.canonicalRepSyncUid(r.syncUid, r.sku, r.targetShelf, r.createdAt)
             obj.addProperty("id", r.id)
+            obj.addProperty("syncUid", syncUid)
             obj.addProperty("sku", r.sku)
             obj.addProperty("name", r.name)
             obj.addProperty("neededQty", r.neededQty)
@@ -1239,6 +1595,17 @@ class WarehouseRepository(
             repArr.add(obj)
         }
         root.add("replenishmentList", repArr)
+
+        val tombArr = JsonArray()
+        for (t in dao.getAllTombstones().take(2000)) {
+            val obj = JsonObject()
+            obj.addProperty("entityType", t.entityType)
+            obj.addProperty("entityId", t.entityId)
+            obj.addProperty("deletedAt", t.deletedAt)
+            obj.addProperty("deletedBy", t.deletedBy)
+            tombArr.add(obj)
+        }
+        root.add("tombstones", tombArr)
         root.add("logs", gson.toJsonTree(logsToInclude))
 
         if (includeLegacyItems) {
@@ -1257,13 +1624,39 @@ class WarehouseRepository(
 
         var addedArticles = 0
         var updatedRecords = 0
+        var deletedRecords = 0
+        var tombChanged = 0
         var addedLogs = 0
         var mixedCount = 0
         var repCount = 0
+        var whCount = 0
+        var recCount = 0
+        var bcCount = 0
 
+        val incTombstones = mutableListOf<TombstoneEntity>()
         val incWarehouses = mutableListOf<WarehouseEntity>()
         val incArticles = mutableListOf<ArticleEntity>()
         val incStocks = mutableListOf<StockLocationEntity>()
+
+        root.getAsJsonArray("tombstones")?.forEach { el ->
+            if (!el.isJsonObject) return@forEach
+            val o = el.asJsonObject
+            val type = o.str("entityType").trim()
+            val id = o.str("entityId").trim()
+            val deletedAt = o.str("deletedAt").trim()
+            if (type.isNotEmpty() && id.isNotEmpty() && deletedAt.isNotEmpty() &&
+                !(type == "warehouse" && isDefaultWarehouseId(id))
+            ) {
+                incTombstones.add(
+                    TombstoneEntity(
+                        entityType = type.take(32),
+                        entityId = id.take(190),
+                        deletedAt = deletedAt.take(40),
+                        deletedBy = o.str("deletedBy").trim().take(64)
+                    )
+                )
+            }
+        }
 
         root.getAsJsonArray("warehouses")?.forEach { el ->
             val o = el.asJsonObject
@@ -1276,7 +1669,8 @@ class WarehouseRepository(
                         name = wname,
                         isStore = o.bool("isStore", false),
                         isDefault = o.bool("isDefault", false),
-                        colorHex = o.str("colorHex").ifBlank { "#38bdf8" }
+                        colorHex = o.str("colorHex").ifBlank { "#38bdf8" },
+                        updatedAt = o.str("updatedAt")
                     )
                 )
             }
@@ -1397,55 +1791,271 @@ class WarehouseRepository(
         }
 
         dao.runInTransaction {
-            // 0. Warehouses
-            val existingWhIds = dao.getAllWarehouses().mapTo(HashSet()) { it.id }
-            for (wh in incWarehouses) {
-                if (!existingWhIds.contains(wh.id)) {
-                    dao.upsertWarehouse(wh)
+            // 0a. Tombstones (združi in uveljavi PRED ostalimi tabelami, da se izbrisano ne povrne)
+            val tombMap = mutableMapOf<String, TombstoneEntity>()
+            for (t in dao.getAllTombstones()) {
+                tombMap["${t.entityType}|${t.entityId}"] = t
+            }
+            for (t in incTombstones) {
+                val tMs = parseIsoMillis(t.deletedAt)
+                if (tMs <= 0L) continue
+                val key = "${t.entityType}|${t.entityId}"
+                val prev = tombMap[key]
+                if (prev == null || tMs > parseIsoMillis(prev.deletedAt)) {
+                    dao.upsertTombstone(t)
+                    tombMap[key] = t
+                    tombChanged++
                 }
             }
 
-            // 1. Articles LWW
+            for (key in tombMap.keys.toList()) {
+                val t = tombMap[key] ?: continue
+                val tMs = parseIsoMillis(t.deletedAt)
+                when (t.entityType) {
+                    "article" -> {
+                        val exArt = dao.getArticle(t.entityId)
+                        if (exArt != null) {
+                            if (parseIsoMillis(exArt.lastUpdated) <= tMs) {
+                                for (st in dao.getStocksForSku(t.entityId)) {
+                                    if (parseIsoMillis(st.lastUpdated) <= tMs) {
+                                        dao.deleteStockById(st.id)
+                                        recordTombstone("stock_location", st.id, t.deletedAt, t.deletedBy)
+                                        tombMap["stock_location|${st.id}"] = TombstoneEntity("stock_location", st.id, t.deletedAt, t.deletedBy)
+                                    }
+                                }
+                                for (bc in dao.getBarcodesForSku(t.entityId)) {
+                                    if (parseIsoMillis(bc.createdAt) <= tMs) {
+                                        dao.deleteBarcode(bc.barcode)
+                                        recordTombstone("barcode", bc.barcode, t.deletedAt, t.deletedBy)
+                                        tombMap["barcode|${bc.barcode}"] = TombstoneEntity("barcode", bc.barcode, t.deletedAt, t.deletedBy)
+                                    }
+                                }
+                                for (rp in dao.getReplenishmentsForSku(t.entityId)) {
+                                    val rMs = max(parseIsoMillis(rp.createdAt), parseIsoMillis(rp.completedAt.orEmpty()))
+                                    if (rMs <= tMs) {
+                                        val rUid = WarehouseBusinessLogic.canonicalRepSyncUid(rp.syncUid, t.entityId, rp.targetShelf, rp.createdAt)
+                                        dao.deleteReplenishment(rp.id)
+                                        recordTombstone("replenishment", rUid, t.deletedAt, t.deletedBy)
+                                        tombMap["replenishment|$rUid"] = TombstoneEntity("replenishment", rUid, t.deletedAt, t.deletedBy)
+                                    }
+                                }
+                                dao.deleteArticle(t.entityId)
+                                deletedRecords++
+                            } else {
+                                clearTombstone("article", t.entityId)
+                                tombMap.remove(key)
+                                tombChanged++
+                            }
+                        }
+                    }
+                    "stock_location" -> {
+                        val exSt = dao.getStockById(t.entityId)
+                        if (exSt != null) {
+                            if (parseIsoMillis(exSt.lastUpdated) <= tMs) {
+                                dao.deleteStockById(t.entityId)
+                                deletedRecords++
+                            } else {
+                                clearTombstone("stock_location", t.entityId)
+                                tombMap.remove(key)
+                                tombChanged++
+                            }
+                        }
+                    }
+                    "barcode" -> {
+                        val exBc = dao.getBarcode(t.entityId)
+                        if (exBc != null) {
+                            if (parseIsoMillis(exBc.createdAt) <= tMs) {
+                                dao.deleteBarcode(t.entityId)
+                                deletedRecords++
+                            } else {
+                                clearTombstone("barcode", t.entityId)
+                                tombMap.remove(key)
+                                tombChanged++
+                            }
+                        }
+                    }
+                    "mixed_box" -> {
+                        val exBox = dao.getMixedBox(t.entityId)
+                        if (exBox != null) {
+                            val exMs = max(parseIsoMillis(exBox.updatedAt), parseIsoMillis(exBox.createdAt))
+                            if (exMs <= tMs) {
+                                for (st in dao.getStocksForMixedBox(t.entityId)) {
+                                    if (parseIsoMillis(st.lastUpdated) <= tMs) {
+                                        dao.deleteStockById(st.id)
+                                        recordTombstone("stock_location", st.id, t.deletedAt, t.deletedBy)
+                                        tombMap["stock_location|${st.id}"] = TombstoneEntity("stock_location", st.id, t.deletedAt, t.deletedBy)
+                                    }
+                                }
+                                dao.deleteMixedBox(t.entityId)
+                                deletedRecords++
+                            } else {
+                                clearTombstone("mixed_box", t.entityId)
+                                tombMap.remove(key)
+                                tombChanged++
+                            }
+                        }
+                    }
+                    "replenishment" -> {
+                        val exRep = dao.getReplenishmentBySyncUid(t.entityId)
+                        if (exRep != null) {
+                            val exMs = max(parseIsoMillis(exRep.createdAt), parseIsoMillis(exRep.completedAt.orEmpty()))
+                            if (exMs <= tMs) {
+                                dao.deleteReplenishment(exRep.id)
+                                deletedRecords++
+                            } else {
+                                clearTombstone("replenishment", t.entityId)
+                                tombMap.remove(key)
+                                tombChanged++
+                            }
+                        }
+                    }
+                    "receiving_session" -> {
+                        val exRec = dao.getReceivingSessionById(t.entityId)
+                        if (exRec != null) {
+                            val exMs = max(parseIsoMillis(exRec.startedAt), parseIsoMillis(exRec.finishedAt.orEmpty()))
+                            if (exMs <= tMs) {
+                                dao.deleteReceivingSession(t.entityId)
+                                deletedRecords++
+                            } else {
+                                clearTombstone("receiving_session", t.entityId)
+                                tombMap.remove(key)
+                                tombChanged++
+                            }
+                        }
+                    }
+                    "warehouse" -> {
+                        if (!isDefaultWarehouseId(t.entityId)) {
+                            val exWh = dao.getAllWarehouses().firstOrNull { it.id == t.entityId }
+                            if (exWh != null) {
+                                if (parseIsoMillis(exWh.updatedAt) <= tMs) {
+                                    dao.deleteWarehouse(t.entityId)
+                                    deletedRecords++
+                                } else {
+                                    clearTombstone("warehouse", t.entityId)
+                                    tombMap.remove(key)
+                                    tombChanged++
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 0b. Warehouses
+            val existingWhMap = dao.getAllWarehouses().associateBy { it.id }
+            for (wh in incWarehouses) {
+                val whMs = parseIsoMillis(wh.updatedAt)
+                if (!isDefaultWarehouseId(wh.id)) {
+                    val tomb = tombMap["warehouse|${wh.id}"]
+                    if (tomb != null) {
+                        if (whMs <= parseIsoMillis(tomb.deletedAt)) continue
+                        clearTombstone("warehouse", wh.id)
+                        tombMap.remove("warehouse|${wh.id}")
+                        tombChanged++
+                    }
+                }
+                val exWh = existingWhMap[wh.id]
+                if (exWh == null) {
+                    dao.upsertWarehouse(wh)
+                    whCount++
+                } else {
+                    val exMs = parseIsoMillis(exWh.updatedAt)
+                    val differs = exWh.name != wh.name || exWh.isStore != wh.isStore || exWh.colorHex != wh.colorHex
+                    if (whMs > exMs || (whMs == exMs && differs)) {
+                        dao.upsertWarehouse(wh)
+                        whCount++
+                    }
+                }
+            }
+
+            // 1. Articles LWW + tombstone zaščita
             for (art in incArticles) {
+                val incMs = parseIsoMillis(art.lastUpdated)
+                val tomb = tombMap["article|${art.sku}"]
+                if (tomb != null) {
+                    if (incMs <= parseIsoMillis(tomb.deletedAt)) continue
+                    clearTombstone("article", art.sku)
+                    tombMap.remove("article|${art.sku}")
+                    tombChanged++
+                }
                 val existing = dao.getArticle(art.sku)
                 if (existing == null) {
                     dao.upsertArticle(art)
                     addedArticles++
-                } else if (parseIsoMillis(art.lastUpdated) >= parseIsoMillis(existing.lastUpdated)) {
-                    dao.upsertArticle(art)
-                    updatedRecords++
+                } else {
+                    val exMs = parseIsoMillis(existing.lastUpdated)
+                    if (incMs > exMs || (incMs == exMs && existing != art)) {
+                        dao.upsertArticle(art)
+                        updatedRecords++
+                    }
                 }
             }
 
-            // Preveri obstoječe inventure ('adjust') pred obdelavo lokacij in dnevnikov
+            // Preveri obstoječe in prihajajoče inventure ('adjust') pred obdelavo lokacij in dnevnikov
             val existingLogs = dao.getAllLogs()
             val latestAdjustByStock = mutableMapOf<String, Long>()
             for (el in existingLogs) {
-                if (el.changeType == "adjust" && el.shelf.isNotBlank()) {
+                if (el.changeType == "adjust" && el.shelf.isNotBlank() && !el.shelf.contains("➔")) {
                     val sid = WarehouseBusinessLogic.buildStockId(el.sku, el.boxNum, el.shelf)
                     val ms = parseIsoMillis(el.timestamp)
-                    val prev = latestAdjustByStock[sid] ?: 0L
-                    if (ms > prev) latestAdjustByStock[sid] = ms
+                    if (ms > (latestAdjustByStock[sid] ?: 0L)) latestAdjustByStock[sid] = ms
+                }
+            }
+            val parsedIncomingLogs = root.getAsJsonArray("logs")?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }.orEmpty()
+            for (o in parsedIncomingLogs) {
+                val ts = o.str("timestamp")
+                if (ts.isBlank()) continue
+                val cType = o.str("changeType").ifBlank { o.str("action").ifBlank { "adjust" } }
+                val sku = o.str("sku").trim()
+                val bNum = max(1, o.int("boxNum", 1))
+                val shelf = o.str("shelf").ifBlank {
+                    val loc = o.str("location")
+                    if (loc.contains("➔")) "" else loc
+                }
+                if (cType == "adjust" && sku.isNotEmpty() && shelf.isNotEmpty() && !shelf.contains("➔")) {
+                    val sid = WarehouseBusinessLogic.buildStockId(sku, bNum, shelf)
+                    val ms = parseIsoMillis(ts)
+                    if (ms > (latestAdjustByStock[sid] ?: 0L)) latestAdjustByStock[sid] = ms
                 }
             }
 
-            // 2. Stock locations LWW + sledenje lokacij, posodobljenih iz oddaljenega posnetka
+            // 2. Stock locations LWW + sledenje lokacij, pokritih z oddaljenim posnetkom
             val overwrittenByRemote = mutableMapOf<String, Long>()
             for (st in incStocks) {
-                val existing = dao.getStockById(st.id)
                 val incMs = parseIsoMillis(st.lastUpdated)
+                val artTombMs = tombMap["article|${st.sku}"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                val stkTombMs = tombMap["stock_location|${st.id}"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                val effTombMs = max(artTombMs, stkTombMs)
+                if (effTombMs > 0L && incMs <= effTombMs) continue
+                if (stkTombMs > 0L && incMs > stkTombMs && (artTombMs == 0L || incMs > artTombMs)) {
+                    clearTombstone("stock_location", st.id)
+                    tombMap.remove("stock_location|${st.id}")
+                    tombChanged++
+                }
+
+                val existing = dao.getStockById(st.id)
                 if (existing == null) {
                     dao.upsertStock(st)
                     overwrittenByRemote[st.id] = incMs
                     updatedRecords++
-                } else if (incMs >= parseIsoMillis(existing.lastUpdated)) {
-                    dao.upsertStock(st)
-                    overwrittenByRemote[st.id] = incMs
-                    updatedRecords++
+                } else {
+                    val exMs = parseIsoMillis(existing.lastUpdated)
+                    if (incMs >= exMs) {
+                        val differs = existing.count != st.count ||
+                            existing.warehouse != st.warehouse ||
+                            existing.isPrimary != st.isPrimary ||
+                            existing.boxId != st.boxId ||
+                            existing.shelf != st.shelf
+                        if (incMs > exMs || (incMs == exMs && differs)) {
+                            dao.upsertStock(st)
+                            updatedRecords++
+                        }
+                        overwrittenByRemote[st.id] = incMs
+                    }
                 }
             }
 
-            // 3. Mixed boxes LWW
+            // 3. Mixed boxes LWW + tombstone
             root.getAsJsonArray("mixedBoxes")?.forEach { el ->
                 val o = el.asJsonObject
                 val boxId = o.str("boxId").ifBlank { o.str("id") }.trim()
@@ -1453,6 +2063,14 @@ class WarehouseRepository(
                     val itemsEl = o.get("items") ?: JsonArray()
                     val createdAt = o.str("createdAt").ifBlank { WarehouseBusinessLogic.isoNow() }
                     val updatedAt = o.str("updatedAt").ifBlank { createdAt }
+                    val incMs = max(parseIsoMillis(updatedAt), parseIsoMillis(createdAt))
+                    val tomb = tombMap["mixed_box|$boxId"]
+                    if (tomb != null) {
+                        if (incMs <= parseIsoMillis(tomb.deletedAt)) return@forEach
+                        clearTombstone("mixed_box", boxId)
+                        tombMap.remove("mixed_box|$boxId")
+                        tombChanged++
+                    }
                     val entity = MixedBoxEntity(
                         boxId = boxId,
                         boxNumber = o.str("boxNumber").ifBlank { boxId },
@@ -1465,75 +2083,120 @@ class WarehouseRepository(
                         updatedAt = updatedAt
                     )
                     val existing = dao.getMixedBox(boxId)
-                    if (existing == null || parseIsoMillis(updatedAt) >= parseIsoMillis(existing.updatedAt)) {
+                    if (existing == null) {
                         dao.upsertMixedBox(entity)
                         mixedCount++
+                    } else {
+                        val exMs = parseIsoMillis(existing.updatedAt)
+                        if (incMs > exMs || (incMs == exMs && existing != entity)) {
+                            dao.upsertMixedBox(entity)
+                            mixedCount++
+                        }
                     }
                 }
             }
 
-            // 4. Replenishment list merge
+            // 4. Replenishment list merge (ujemanje po syncUid brez trkov lokalnih ID-jev!)
             root.getAsJsonArray("replenishmentList")?.forEach { el ->
                 val o = el.asJsonObject
-                val id = o.long("id", 0L)
                 val sku = o.str("sku").trim()
                 if (sku.isNotEmpty()) {
                     val incStatus = o.str("status").ifBlank { "pending" }
                     val incCreated = o.str("createdAt").ifBlank { WarehouseBusinessLogic.isoNow() }
+                    val incCompletedAt = o.strOrNull("completedAt")
+                    val targetShelf = o.str("targetShelf").ifBlank { "Prodajne police" }
+                    val syncUid = WarehouseBusinessLogic.canonicalRepSyncUid(o.str("syncUid"), sku, targetShelf, incCreated)
+                    val repMs = max(parseIsoMillis(incCreated), parseIsoMillis(incCompletedAt.orEmpty()))
+
+                    val artTombMs = tombMap["article|$sku"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                    val repTombMs = tombMap["replenishment|$syncUid"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                    val effTombMs = max(artTombMs, repTombMs)
+                    if (effTombMs > 0L && repMs <= effTombMs) return@forEach
+                    if (repTombMs > 0L && repMs > repTombMs && (artTombMs == 0L || repMs > artTombMs)) {
+                        clearTombstone("replenishment", syncUid)
+                        tombMap.remove("replenishment|$syncUid")
+                        tombChanged++
+                    }
+
+                    val existing = dao.getReplenishmentBySyncUid(syncUid)
+                        ?: dao.getReplenishmentsForSku(sku).firstOrNull { it.targetShelf == targetShelf && it.createdAt == incCreated }
+
                     val entity = ReplenishmentEntity(
-                        id = if (id > 0L) id else 0L,
+                        id = existing?.id ?: 0L,
                         sku = sku,
                         name = o.str("name").ifBlank { "Artikel $sku" },
                         neededQty = max(1, o.int("neededQty", 1)),
                         currentShelfQty = max(0, o.int("currentShelfQty", 0)),
-                        targetShelf = o.str("targetShelf").ifBlank { "Prodajne police" },
+                        targetShelf = targetShelf,
                         warehouse = o.str("sourceWarehouse").ifBlank { o.str("warehouse").ifBlank { "zgornje" } },
                         sourceLocation = o.str("sourceLocation").ifBlank { "Ni zaloge v skladišču" },
                         boxId = o.strOrNull("boxId"),
                         status = incStatus,
                         transferredQty = o.int("transferredQty", 0),
                         createdAt = incCreated,
-                        completedAt = o.strOrNull("completedAt")
+                        completedAt = incCompletedAt,
+                        syncUid = syncUid
                     )
-                    val existing = if (id > 0L) dao.getReplenishmentById(id) else null
                     if (existing == null) {
                         dao.upsertReplenishment(entity)
                         repCount++
                     } else if (incStatus == "completed" && existing.status != "completed") {
                         dao.upsertReplenishment(entity)
                         repCount++
-                    } else if (existing.status != "completed" && parseIsoMillis(incCreated) >= parseIsoMillis(existing.createdAt)) {
-                        dao.upsertReplenishment(entity)
+                    } else if (existing.status != "completed") {
+                        val incMs = parseIsoMillis(incCreated)
+                        val exMs = parseIsoMillis(existing.createdAt)
+                        val differs = existing.syncUid != syncUid ||
+                            existing.neededQty != entity.neededQty ||
+                            existing.sourceLocation != entity.sourceLocation
+                        if (incMs > exMs || (incMs == exMs && differs)) {
+                            dao.upsertReplenishment(entity)
+                            repCount++
+                        }
                     }
                 }
             }
 
-            // 4b. Receiving sessions merge (končana seja zmaga nad aktivno)
+            // 4b. Receiving sessions merge (združevanje vnosov po ID + končana seja zmaga nad aktivno)
+            val initMapType = object : TypeToken<MutableMap<String, MutableMap<Int, Int>>>() {}.type
+            val recEntriesType = object : TypeToken<List<ReceivingEntry>>() {}.type
             root.getAsJsonArray("receivingSessions")?.forEach { el ->
                 val o = el.asJsonObject
                 val rsId = o.str("id").trim()
                 if (rsId.isNotEmpty()) {
                     val incActive = o.bool("active", false)
                     val incBoxes = max(0, o.int("totalBoxes", 0))
+                    val incStarted = o.str("startedAt").ifBlank { WarehouseBusinessLogic.isoNow() }
+                    val incFinished = o.strOrNull("finishedAt")
+                    val recMs = max(parseIsoMillis(incStarted), parseIsoMillis(incFinished.orEmpty()))
+
+                    val tomb = tombMap["receiving_session|$rsId"]
+                    if (tomb != null) {
+                        if (recMs <= parseIsoMillis(tomb.deletedAt)) return@forEach
+                        clearTombstone("receiving_session", rsId)
+                        tombMap.remove("receiving_session|$rsId")
+                        tombChanged++
+                    }
+
                     val initJson = o.str("initialStockJson").ifBlank {
                         o.get("initialStock")?.let { gson.toJson(it) } ?: "{}"
                     }
                     val entJson = o.str("entriesJson").ifBlank {
                         o.get("entries")?.let { gson.toJson(it) } ?: "[]"
                     }
+                    val incName = o.str("name").ifBlank { "Prevzem" }
+                    val incWh = o.str("warehouse").ifBlank { "all" }
                     val ex = dao.getReceivingSessionById(rsId)
-                    val shouldUpsert = ex == null ||
-                        (!incActive && ex.active) ||
-                        (incActive == ex.active && incBoxes >= ex.totalBoxes)
-                    if (shouldUpsert) {
+
+                    if (ex == null) {
                         dao.upsertReceivingSession(
                             ReceivingSessionEntity(
                                 id = rsId,
-                                name = o.str("name").ifBlank { "Prevzem" },
-                                warehouse = o.str("warehouse").ifBlank { "all" },
+                                name = incName,
+                                warehouse = incWh,
                                 active = incActive,
-                                startedAt = o.str("startedAt").ifBlank { WarehouseBusinessLogic.isoNow() },
-                                finishedAt = o.strOrNull("finishedAt"),
+                                startedAt = incStarted,
+                                finishedAt = incFinished,
                                 initialStockJson = initJson,
                                 entriesJson = entJson,
                                 totalBoxes = incBoxes,
@@ -1542,40 +2205,112 @@ class WarehouseRepository(
                                 incompleteItemsCount = max(0, o.int("incompleteItemsCount", 0))
                             )
                         )
+                        recCount++
+                    } else {
+                        val exEntries = runCatching { gson.fromJson<List<ReceivingEntry>>(ex.entriesJson, recEntriesType) }.getOrNull().orEmpty()
+                        val inEntries = runCatching { gson.fromJson<List<ReceivingEntry>>(entJson, recEntriesType) }.getOrNull().orEmpty()
+                        val mergedMap = linkedMapOf<String, ReceivingEntry>()
+                        for (ent in exEntries + inEntries) {
+                            val ek = ent.id.ifBlank { "${ent.timestamp}|${ent.sku}|${ent.boxNum}|${ent.shelf}|${ent.count}" }
+                            if (!mergedMap.containsKey(ek)) mergedMap[ek] = ent
+                        }
+                        val mergedEntries = mergedMap.values.sortedBy { it.timestamp }
+                        val exInit: MutableMap<String, MutableMap<Int, Int>> =
+                            runCatching { gson.fromJson<MutableMap<String, MutableMap<Int, Int>>>(ex.initialStockJson, initMapType) }
+                                .getOrNull() ?: mutableMapOf()
+                        val inInit: Map<String, MutableMap<Int, Int>> =
+                            runCatching { gson.fromJson<Map<String, MutableMap<Int, Int>>>(initJson, initMapType) }
+                                .getOrNull().orEmpty()
+                        for ((kSku, bMap) in inInit) {
+                            if (!exInit.containsKey(kSku)) exInit[kSku] = bMap
+                        }
+
+                        val mergedActive = ex.active && incActive
+                        val mergedFinished = if (!incActive && incFinished != null) incFinished else (ex.finishedAt ?: incFinished)
+                        val mergedEntJson = gson.toJson(mergedEntries)
+                        val mergedInitJson = gson.toJson(exInit)
+                        val calcBoxes = mergedEntries.sumOf { max(0, it.count) }
+                        val calcSkus = mergedEntries.map { it.sku.trim() }.filter { it.isNotEmpty() }.distinct().size
+                        val mergedBoxes = max(calcBoxes, max(incBoxes, ex.totalBoxes))
+                        val mergedSkus = max(calcSkus, max(o.int("uniqueSkusCount", 0), ex.uniqueSkusCount))
+                        val mergedComp = if (!incActive && ex.active) max(0, o.int("totalCompletedSets", 0)) else max(ex.totalCompletedSets, o.int("totalCompletedSets", 0))
+                        val mergedInc = if (!incActive && ex.active) max(0, o.int("incompleteItemsCount", 0)) else max(ex.incompleteItemsCount, o.int("incompleteItemsCount", 0))
+
+                        val differs = mergedActive != ex.active ||
+                            (ex.finishedAt ?: "") != (mergedFinished ?: "") ||
+                            mergedEntries.size != exEntries.size ||
+                            mergedInitJson != ex.initialStockJson ||
+                            mergedBoxes != ex.totalBoxes ||
+                            (incWh != ex.warehouse && mergedActive)
+                        if (differs) {
+                            dao.upsertReceivingSession(
+                                ReceivingSessionEntity(
+                                    id = rsId,
+                                    name = if (incName != "Prevzem") incName else ex.name,
+                                    warehouse = incWh,
+                                    active = mergedActive,
+                                    startedAt = ex.startedAt,
+                                    finishedAt = mergedFinished,
+                                    initialStockJson = mergedInitJson,
+                                    entriesJson = mergedEntJson,
+                                    totalBoxes = mergedBoxes,
+                                    uniqueSkusCount = mergedSkus,
+                                    totalCompletedSets = mergedComp,
+                                    incompleteItemsCount = mergedInc
+                                )
+                            )
+                            recCount++
+                        }
                     }
                 }
             }
 
-            // 4c. Article Barcodes merge (LWW po createdAt)
+            // 4c. Article Barcodes merge (LWW po createdAt + tombstone)
             root.getAsJsonArray("barcodes")?.forEach { el ->
                 val o = el.asJsonObject
                 val code = o.str("barcode").trim()
                 val sku = o.str("sku").trim()
                 if (code.isNotEmpty() && sku.isNotEmpty()) {
                     val created = o.str("createdAt").ifBlank { WarehouseBusinessLogic.isoNow() }
+                    val bcMs = parseIsoMillis(created)
+                    val artTombMs = tombMap["article|$sku"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                    val bcTombMs = tombMap["barcode|$code"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                    val effTombMs = max(artTombMs, bcTombMs)
+                    if (effTombMs > 0L && bcMs <= effTombMs) return@forEach
+                    if (bcTombMs > 0L && bcMs > bcTombMs && (artTombMs == 0L || bcMs > artTombMs)) {
+                        clearTombstone("barcode", code)
+                        tombMap.remove("barcode|$code")
+                        tombChanged++
+                    }
+
+                    val entity = ArticleBarcodeEntity(
+                        barcode = code,
+                        sku = sku,
+                        boxNum = max(1, o.int("boxNum", 1)),
+                        label = o.str("label"),
+                        createdAt = created
+                    )
                     val existing = dao.getBarcode(code)
-                    if (existing == null || parseIsoMillis(created) >= parseIsoMillis(existing.createdAt)) {
-                        dao.upsertBarcode(
-                            ArticleBarcodeEntity(
-                                barcode = code,
-                                sku = sku,
-                                boxNum = max(1, o.int("boxNum", 1)),
-                                label = o.str("label"),
-                                createdAt = created
-                            )
-                        )
-                        updatedRecords++
+                    if (existing == null) {
+                        dao.upsertBarcode(entity)
+                        bcCount++
+                    } else {
+                        val exMs = parseIsoMillis(existing.createdAt)
+                        val differs = existing.sku != entity.sku || existing.boxNum != entity.boxNum || existing.label != entity.label
+                        if (bcMs > exMs || (bcMs == exMs && differs)) {
+                            dao.upsertBarcode(entity)
+                            bcCount++
+                        }
                     }
                 }
             }
 
-            // 5. Logs deduplication + varni CRDT delta replay brez dvojnega štetja
+            // 5. Logs deduplication + varni CRDT delta replay brez dvojnega štetja in brez vstajanja izbrisanega
             val existingFullKeys = existingLogs.mapTo(HashSet()) {
                 "${it.timestamp}|${it.sku}|${max(1, it.boxNum)}|${it.shelf}|${it.changeType}|${it.changeAmount}|${it.deviceId}"
             }
             val existingLegacyKeys = existingLogs.mapTo(HashSet()) { "${it.timestamp}_${it.sku}_${it.changeType}" }
-            root.getAsJsonArray("logs")?.forEach { el ->
-                val o = el.asJsonObject
+            for (o in parsedIncomingLogs) {
                 val ts = o.str("timestamp")
                 if (ts.isNotEmpty()) {
                     val sku = o.str("sku").trim()
@@ -1614,10 +2349,16 @@ class WarehouseRepository(
                         addedLogs++
 
                         if (delta != 0 && sku.isNotEmpty() && shelf.isNotEmpty() &&
-                            changeType in listOf("in", "out")
+                            !shelf.contains("➔") && changeType in listOf("in", "out")
                         ) {
                             val stockId = WarehouseBusinessLogic.buildStockId(sku, bNum, shelf)
                             val logMs = parseIsoMillis(ts)
+                            val artTombMs = tombMap["article|$sku"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                            val stkTombMs = tombMap["stock_location|$stockId"]?.let { parseIsoMillis(it.deletedAt) } ?: 0L
+                            if (max(artTombMs, stkTombMs) > 0L && logMs <= max(artTombMs, stkTombMs)) {
+                                continue
+                            }
+
                             val overwrittenAt = overwrittenByRemote[stockId]
                             val lastAdjustAt = latestAdjustByStock[stockId] ?: 0L
                             val alreadyInRemoteSnapshot = overwrittenAt != null && logMs <= overwrittenAt + 2000L
@@ -1626,12 +2367,16 @@ class WarehouseRepository(
                             if (!alreadyInRemoteSnapshot && !supersededByAudit) {
                                 val curr = dao.getStockById(stockId)
                                 if (curr != null) {
+                                    val convTs = WarehouseBusinessLogic.formatIsoMillis(
+                                        max(parseIsoMillis(WarehouseBusinessLogic.isoNow()), max(parseIsoMillis(curr.lastUpdated), logMs)) + 1L
+                                    )
                                     dao.upsertStock(
                                         curr.copy(
                                             count = max(0, curr.count + delta),
-                                            lastUpdated = WarehouseBusinessLogic.isoNow()
+                                            lastUpdated = convTs
                                         )
                                     )
+                                    updatedRecords++
                                 }
                             }
                         }
@@ -1640,11 +2385,18 @@ class WarehouseRepository(
             }
         }
 
-        // Ne prožimo ponovnega BLE/Cloud push-a ob prejemu sinhronizacije (fromCloudSync = $fromCloudSync)
-        _syncHeader.value = prefs.bumpMutationVersion()
+        val totalChanges = addedArticles + updatedRecords + deletedRecords + tombChanged +
+            addedLogs + mixedCount + repCount + whCount + recCount + bcCount
+        if (totalChanges > 0) {
+            _syncHeader.value = prefs.bumpMutationVersion()
+            if (!fromCloudSync) {
+                onExternalMergeForCloud?.invoke()
+            }
+        }
         return SyncMergeResult(
             addedArticles = addedArticles,
-            updatedRecords = updatedRecords,
+            updatedRecords = updatedRecords + bcCount,
+            deletedRecords = deletedRecords,
             addedLogs = addedLogs,
             mixedBoxes = mixedCount,
             replenishments = repCount

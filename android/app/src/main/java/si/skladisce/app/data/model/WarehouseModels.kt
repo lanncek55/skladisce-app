@@ -182,6 +182,7 @@ data class DispatchItemState(
 data class SyncMergeResult(
     val addedArticles: Int = 0,
     val updatedRecords: Int = 0,
+    val deletedRecords: Int = 0,
     val addedLogs: Int = 0,
     val mixedBoxes: Int = 0,
     val replenishments: Int = 0
@@ -193,10 +194,33 @@ object WarehouseBusinessLogic {
         RegexOption.IGNORE_CASE
     )
 
-    fun isoNow(): String {
+    @Volatile
+    var clockOffsetMs: Long = 0L
+
+    private val lastIssuedMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun formatIsoMillis(ms: Long): String {
+        val safeMs = if (ms > 0L) ms else (System.currentTimeMillis() + clockOffsetMs)
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         sdf.timeZone = TimeZone.getTimeZone("UTC")
-        return sdf.format(Date())
+        return sdf.format(Date(safeMs))
+    }
+
+    fun isoNow(): String {
+        val adjusted = System.currentTimeMillis() + clockOffsetMs
+        val mono = lastIssuedMs.updateAndGet { prev -> max(adjusted, prev + 1L) }
+        return formatIsoMillis(mono)
+    }
+
+    fun resetClockForTests() {
+        clockOffsetMs = 0L
+        lastIssuedMs.set(0L)
+    }
+
+    fun canonicalRepSyncUid(syncUid: String?, sku: String, targetShelf: String, createdAt: String): String {
+        val clean = syncUid?.trim().orEmpty()
+        if (clean.isNotEmpty()) return clean.take(96)
+        return "${sku.trim()}|${targetShelf.trim()}|${createdAt.trim()}".take(96)
     }
 
     fun formatDisplayDateTime(iso: String?): String {

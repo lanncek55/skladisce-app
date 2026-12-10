@@ -694,42 +694,22 @@ object WarehouseOcrParser {
         if (raw.isNullOrBlank()) return false
         val clean = raw.trim()
         if (Regex("^(?:REGAL|LOC|SHELF|SKLADISCE:LOC):", RegexOption.IGNORE_CASE).containsMatchIn(clean)) return true
-        if (Regex("^(?:R[1-6]-[AB]|S[ZSLB][12]?)-P[1-3]$", RegexOption.IGNORE_CASE).matches(clean)) return true
-        if (Regex("^Regal\\s+[A-Za-z0-9-]+", RegexOption.IGNORE_CASE).containsMatchIn(clean)) return true
+        if (Regex("^[A-Z]/[0-5]/[0-5]$", RegexOption.IGNORE_CASE).matches(clean)) return true
+        if (Regex("^Regal\\s+[A-Za-z0-9/\\-]+", RegexOption.IGNORE_CASE).containsMatchIn(clean)) return true
         return false
     }
 
     fun parseShelfQR(raw: String): ShelfQrInfo {
         val clean = raw.trim().replaceFirst(Regex("^(?:REGAL|LOC|SHELF|SKLADISCE:LOC):", RegexOption.IGNORE_CASE), "").trim()
-        var friendly = clean
-        val rackMatch = Regex("^R([1-6])-([AB])-P([1-3])$", RegexOption.IGNORE_CASE).find(clean)
-        if (rackMatch != null) {
-            val row = rackMatch.groupValues[1]
-            val side = if (rackMatch.groupValues[2].uppercase(Locale.US) == "A") "Stran A (Zgoraj)" else "Stran B (Spodaj)"
-            val shelfLabel = when (rackMatch.groupValues[3]) {
-                "1" -> "Spodnja polica"
-                "2" -> "Srednja polica"
-                else -> "Zgornja polica"
-            }
-            friendly = "Regal $row • $side • $shelfLabel"
-        } else {
-            val wallMatch = Regex("^(SZ|SS|SL1|SL2)-P([1-3])$", RegexOption.IGNORE_CASE).find(clean)
-            if (wallMatch != null) {
-                val wallName = when (wallMatch.groupValues[1].uppercase(Locale.US)) {
-                    "SZ" -> "Stena Zgoraj"
-                    "SS" -> "Stena Spodaj"
-                    "SL1" -> "Stena Levo (Nad vrati)"
-                    else -> "Stena Levo (Pod vrati)"
-                }
-                val shelfLabel = when (wallMatch.groupValues[2]) {
-                    "1" -> "Spodnja polica"
-                    "2" -> "Srednja polica"
-                    else -> "Zgornja polica"
-                }
-                friendly = "$wallName • $shelfLabel"
-            }
+        val match = Regex("^([A-Z])/([0-5])/([0-5])$", RegexOption.IGNORE_CASE).find(clean)
+        if (match != null) {
+            val letter = match.groupValues[1].uppercase(Locale.US)
+            val rack = match.groupValues[2]
+            val shelf = match.groupValues[3]
+            val normalized = "$letter/$rack/$shelf"
+            return ShelfQrInfo(code = normalized, displayName = "Regal $letter/$rack • Polica $shelf")
         }
-        return ShelfQrInfo(code = clean, displayName = friendly)
+        return ShelfQrInfo(code = clean, displayName = clean)
     }
 
     fun parseMixedBoxBarcode(raw: String?): String? {

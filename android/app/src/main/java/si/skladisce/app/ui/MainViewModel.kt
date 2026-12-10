@@ -41,6 +41,8 @@ import si.skladisce.app.data.model.ScatteredItem
 import si.skladisce.app.data.model.ShelfLocEntry
 import si.skladisce.app.data.model.WarehouseBusinessLogic
 import si.skladisce.app.export.PdfReportGenerator
+import si.skladisce.app.export.ShelfQrLayoutConfig
+import si.skladisce.app.export.ShelfQrLayoutHelper
 import si.skladisce.app.scanner.CameraOcrAnalyzer
 import si.skladisce.app.scanner.ReceiptItem
 import si.skladisce.app.scanner.ReceiptScanResult
@@ -943,7 +945,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun executeScannerStockChange(isReceive: Boolean) {
         val card = _currentScanResult.value ?: return
         val effectiveDelta = card.multiplier * max(1, card.piecesPerBox) * (if (isReceive) 1 else -1)
-        val shelf = card.locationInput.trim().ifEmpty { "A0/0" }
+        val shelf = card.locationInput.trim().ifEmpty { "A/0/0" }
 
         viewModelScope.launch {
             runCatching {
@@ -1596,7 +1598,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportConsolidationPdf() = runExport { PdfReportGenerator.exportConsolidationPdf(app, scatteredItems.value) }
     fun exportReplenishmentPdf() = runExport { PdfReportGenerator.exportReplenishmentPdf(app, replenishments.value) }
     fun exportAuditReportPdf() = runExport { PdfReportGenerator.exportAuditReportPdf(app, _auditEntries.value, _auditShelfFilter.value) }
-    fun exportShelfQrLabelsPdf() = runExport { PdfReportGenerator.exportShelfQrLabelsPdf(app) }
+    fun loadShelfQrLayout(): ShelfQrLayoutConfig = ShelfQrLayoutHelper.fromJson(repo.prefs.shelfQrLayoutJson)
+    fun saveShelfQrLayout(config: ShelfQrLayoutConfig) {
+        val clean = ShelfQrLayoutHelper.sanitize(config)
+        repo.prefs.shelfQrLayoutJson = ShelfQrLayoutHelper.toJson(clean)
+    }
+    fun exportShelfQrLabels6x6Pdf(config: ShelfQrLayoutConfig, onlyLetter: Char? = null) {
+        val clean = ShelfQrLayoutHelper.sanitize(config)
+        saveShelfQrLayout(clean)
+        val codes = ShelfQrLayoutHelper.buildShelfCodes(clean, onlyLetter)
+        if (codes.isEmpty()) {
+            showMessage("Izberi vsaj eno polico za generiranje QR PDF.")
+            return
+        }
+        runExport { PdfReportGenerator.exportShelfQrLabels6x6Pdf(app, codes) }
+    }
     fun exportReceivingPdf(session: ReceivingSessionModel) = runExport { PdfReportGenerator.exportReceivingReportPdf(app, session) }
     fun exportAndOpenMixedBox6x6(box: MixedBoxWithItems) = runExport { PdfReportGenerator.exportCitizenMixedBoxLabel6x6Pdf(app, box) }
     fun exportInventoryCsv() = runExport { PdfReportGenerator.exportInventoryCsv(app, allItems.value) }

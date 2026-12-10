@@ -108,11 +108,29 @@ class SyncPrefs internal constructor(
         get() = prefs.getInt(KEY_PENDING_CLOUD_COUNT, 0)
         set(value) { prefs.edit().putInt(KEY_PENDING_CLOUD_COUNT, value.coerceAtLeast(0)).apply() }
 
+    var localMutationSeq: Long
+        get() = prefs.getLong(KEY_LOCAL_MUTATION_SEQ, 0L)
+        private set(value) { prefs.edit().putLong(KEY_LOCAL_MUTATION_SEQ, value.coerceAtLeast(0L)).apply() }
+
+    var serverClockOffsetMs: Long
+        get() = prefs.getLong(KEY_CLOCK_OFFSET_MS, 0L)
+        set(value) { prefs.edit().putLong(KEY_CLOCK_OFFSET_MS, value).apply() }
+
     fun markCloudPendingMutation() {
         val nextCnt = pendingCloudCount + 1
+        val nextSeq = localMutationSeq + 1L
         prefs.edit()
             .putBoolean(KEY_PENDING_CLOUD_SYNC, true)
             .putInt(KEY_PENDING_CLOUD_COUNT, nextCnt)
+            .putLong(KEY_LOCAL_MUTATION_SEQ, nextSeq)
+            .apply()
+    }
+
+    fun updateRemainingPending(remaining: Int) {
+        val clean = remaining.coerceAtLeast(0)
+        prefs.edit()
+            .putBoolean(KEY_PENDING_CLOUD_SYNC, clean > 0)
+            .putInt(KEY_PENDING_CLOUD_COUNT, clean)
             .apply()
     }
 
@@ -130,6 +148,10 @@ class SyncPrefs internal constructor(
     var lastKnownWipeAt: String
         get() = prefs.getString(KEY_LAST_WIPE_AT, "") ?: ""
         set(value) { prefs.edit().putString(KEY_LAST_WIPE_AT, value.trim()).apply() }
+
+    var shelfQrLayoutJson: String
+        get() = prefs.getString(KEY_SHELF_QR_LAYOUT, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_SHELF_QR_LAYOUT, value).apply() }
 
     var lastServerHash: String
         get() = prefs.getString(KEY_LAST_SERVER_HASH, "") ?: ""
@@ -172,8 +194,11 @@ class SyncPrefs internal constructor(
         private const val KEY_PENDING_CLOUD_COUNT = "skladisce_cloud_pending_count"
         private const val KEY_LAST_CLOUD_SYNC_AT = "skladisce_cloud_last_sync_at"
         private const val KEY_LAST_WIPE_AT = "skladisce_cloud_last_wipe_at"
+        private const val KEY_SHELF_QR_LAYOUT = "skladisce_shelf_qr_layout_v1"
         private const val KEY_LAST_SERVER_HASH = "skladisce_cloud_last_srv_hash"
         private const val KEY_CLOUD_AUTO_SYNC = "skladisce_cloud_auto_sync"
+        private const val KEY_LOCAL_MUTATION_SEQ = "skladisce_cloud_local_mut_seq"
+        private const val KEY_CLOCK_OFFSET_MS = "skladisce_cloud_clock_offset_ms"
 
         /**
          * Deterministični 32-bit FNV-1a hash (enak kot v db.js za BLE Mesh združljivost)

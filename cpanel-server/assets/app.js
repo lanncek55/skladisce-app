@@ -3,6 +3,44 @@
 
     const THEME_KEY = 'skladisce_theme_v1';
     const AUDIT_DRAFT_KEY = 'skladisce_audit_draft_v1';
+    const SHELF_QR_LAYOUT_KEY = 'skladisce_shelf_qr_layout_v1';
+
+    function loadShelfQrLayout() {
+        const helper = window.SkladisceShelfQrPdf;
+        try {
+            const raw = localStorage.getItem(SHELF_QR_LAYOUT_KEY);
+            if (raw && helper) {
+                return helper.sanitizeLayout(JSON.parse(raw));
+            }
+        } catch {
+            // Ignored
+        }
+        return helper ? helper.createDefaultLayout() : {
+            letterFrom: 'A', letterTo: 'R', rackFrom: 0, rackTo: 3, defaultShelves: 3, racks: {},
+        };
+    }
+
+    function saveShelfQrLayout(layout) {
+        state.shelfQrLayout = layout;
+        try {
+            localStorage.setItem(SHELF_QR_LAYOUT_KEY, JSON.stringify(layout));
+        } catch {
+            // Storage quota ignored
+        }
+    }
+
+    function extractShelfQrCode(raw) {
+        if (window.SkladisceShelfQrPdf) {
+            const parsed = window.SkladisceShelfQrPdf.parseShelfCode(raw);
+            if (parsed) return parsed.code;
+        }
+        const cleaned = String(raw || '')
+            .trim()
+            .replace(/^(?:REGAL|LOC|SHELF|SKLADISCE:LOC):/i, '')
+            .trim()
+            .toUpperCase();
+        return /^[A-Z]\/[0-5]\/[0-5]$/.test(cleaned) ? cleaned : null;
+    }
 
     const state = {
         loading: true,
@@ -21,7 +59,9 @@
         barcodes: [],
         replenishments: [],
         mixedBoxes: [],
-        policeSubTab: 'replenish', // replenish | mixed | warehouses
+        policeSubTab: 'replenish', // replenish | mixed | warehouses | qrlabels
+        shelfQrLayout: loadShelfQrLayout(),
+        shelfQrPreviewCode: '',
 
         adminUsers: [],
         adminTokens: [],
@@ -186,6 +226,9 @@
         if (it.name.toLowerCase().includes(qLower)) return true;
         if ((it.primaryShelf || '').toLowerCase().includes(qLower)) return true;
         if ((it.category || '').toLowerCase().includes(qLower)) return true;
+        if ((it.breakdown || []).some((b) => (b.locations || []).some((l) => (l.name || '').toLowerCase().includes(qLower)))) {
+            return true;
+        }
         return (it.barcodes || []).some((b) => String(b.barcode).toLowerCase().includes(qLower));
     }
 
@@ -426,6 +469,15 @@
             continuous: isDispatch,
             onSwitchToReceipt: openReceiptScannerForDispatch,
             onDetected: (code) => {
+                const shelfQr = extractShelfQrCode(code);
+                if (shelfQr) {
+                    state.invQuery = shelfQr;
+                    state.invChipFilter = 'all';
+                    state.invWhFilter = 'all';
+                    showToast(`Izbran regal: ${shelfQr}`);
+                    switchTab('zaloga');
+                    return;
+                }
                 const hit = findItemByCodeOrQuery(code);
                 if (isDispatch) {
                     if (hit) addToDispatchCart(hit.item.sku, 'complete_set');
@@ -759,6 +811,7 @@
                     <button type="button" class="btn" data-jump="inventura">📋 Nadaljuj inventuro</button>
                     <button type="button" class="btn" id="btnDashNewArt">+ Nov artikel</button>
                     <button type="button" class="btn" id="btnDashBarcodes">🔗 Poveži črtne kode</button>
+                    <button type="button" class="btn" id="btnDashQrLabels">🏷️ QR nalepke (6×6 cm)</button>
                 </div>
             </div>
 
@@ -911,12 +964,25 @@
         document.getElementById('btnDashNewArt')?.addEventListener('click', () => openArticleEditModal(null));
         document.getElementById('btnDashAddArticle')?.addEventListener('click', () => openArticleEditModal(null));
         document.getElementById('btnDashBarcodes')?.addEventListener('click', () => openBarcodeManagerModal());
+        document.getElementById('btnDashQrLabels')?.addEventListener('click', () => {
+            state.policeSubTab = 'qrlabels';
+            switchTab('police');
+        });
         document.getElementById('btnDashScanLookup')?.addEventListener('click', () => {
             openCameraScanner({
                 title: 'Skeniraj kodo za vpogled v artikel',
                 continuous: false,
                 onSwitchToReceipt: openReceiptScannerForDispatch,
                 onDetected: (code) => {
+                    const shelfQr = extractShelfQrCode(code);
+                    if (shelfQr) {
+                        state.invQuery = shelfQr;
+                        state.invChipFilter = 'all';
+                        state.invWhFilter = 'all';
+                        showToast(`Izbran regal: ${shelfQr}`);
+                        switchTab('zaloga');
+                        return;
+                    }
                     const hit = findItemByCodeOrQuery(code);
                     if (hit) {
                         openArticleDetailModal(hit.item.sku);
@@ -1378,7 +1444,9 @@
 
     function renderInventuraTab(container) {
         const all = Object.values(state.auditMap);
-        const shelves = Array.from(new Set(all.filter((r) => state.auditWhFilter === 'all' || r.warehouse === state.auditWhFilter).map((r) => r.shelf))).sort();
+        const shelfSet = new Set(all.filter((r) => state.auditWhFilter === 'all' || r.warehouse === state.auditWhFilter).map((r) => r.shelf));
+        if (state.auditShelfFilter && state.auditShelfFilter !== 'all') shelfSet.add(state.auditShelfFilter);
+        const shelves = Array.from(shelfSet).sort();
 
         container.innerHTML = `
             <div class="print-only">
@@ -1496,6 +1564,13 @@
                 title: 'Skeniraj v inventuro (+1 kos)',
                 continuous: true,
                 onDetected: (code) => {
+                    const shelfQr = extractShelfQrCode(code);
+                    if (shelfQr) {
+                        state.auditShelfFilter = shelfQr;
+                        showToast(`Regal inventure: ${shelfQr}`);
+                        renderTabContent();
+                        return;
+                    }
                     if (!applyAuditScanHit(code)) {
                         showToast(`Neznana koda: ${code}`, 'err');
                     }
@@ -2235,9 +2310,18 @@
         document.getElementById('btnInvCsv')?.addEventListener('click', () => exportInventoryCsv(getFilteredInventory()));
         document.getElementById('btnInvScan')?.addEventListener('click', () => {
             openCameraScanner({
-                title: 'Skeniraj kodo izdelka',
+                title: 'Skeniraj kodo izdelka ali regala',
                 continuous: false,
                 onDetected: (code) => {
+                    const shelfQr = extractShelfQrCode(code);
+                    if (shelfQr) {
+                        state.invQuery = shelfQr;
+                        state.invChipFilter = 'all';
+                        state.invWhFilter = 'all';
+                        showToast(`Filtrirano po regalu: ${shelfQr}`);
+                        renderTabContent();
+                        return;
+                    }
                     const hit = findItemByCodeOrQuery(code);
                     if (hit) {
                         openArticleDetailModal(hit.item.sku);
@@ -2268,11 +2352,333 @@
         });
     }
 
+    function getQrHelper() {
+        return window.SkladisceShelfQrPdf || null;
+    }
+
+    function renderQrPreviewAsync(previewCode) {
+        const host = document.getElementById('qrSvgPreviewHost');
+        const qrApi = getQrHelper();
+        if (!host || !qrApi || !previewCode) return;
+        host.innerHTML = '<div class="muted" style="text-align:center;">Nalagam predogled...</div>';
+        qrApi.ensureZxing().then((zx) => {
+            const curHost = document.getElementById('qrSvgPreviewHost');
+            if (!curHost) return;
+            curHost.innerHTML = qrApi.renderLabelSvg(previewCode, zx);
+        }).catch((err) => {
+            const curHost = document.getElementById('qrSvgPreviewHost');
+            if (curHost) {
+                curHost.innerHTML = `<div class="muted" style="padding:12px;text-align:center;">${esc(err?.message || 'Predogled ni na voljo.')}</div>`;
+            }
+        });
+    }
+
+    function buildQrLabelsSubTabHtml() {
+        const qrApi = getQrHelper();
+        if (!qrApi) {
+            return '<div class="card"><p class="muted">Modul shelf-qr-pdf.js ni naložen. Osveži stran.</p></div>';
+        }
+        const layout = state.shelfQrLayout ? qrApi.sanitizeLayout(state.shelfQrLayout) : qrApi.createDefaultLayout();
+        state.shelfQrLayout = layout;
+
+        const allCodes = qrApi.buildShelfCodes(layout);
+        const activeLetters = qrApi.getActiveLetters(layout);
+        const totalRacks = Object.keys(layout.racks || {}).length;
+        const previewCode = (state.shelfQrPreviewCode && allCodes.includes(state.shelfQrPreviewCode))
+            ? state.shelfQrPreviewCode
+            : (allCodes[0] || '');
+        state.shelfQrPreviewCode = previewCode;
+
+        const rowCardsHtml = activeLetters.length === 0
+            ? `
+                <div class="empty-hero" style="margin-bottom:0;">
+                    <h3 style="margin:0 0 6px;">Nobena polica še ni izbrana</h3>
+                    <p class="muted" style="margin:0;">Izberi obseg zgoraj (npr. A–R, regali 0–3, 3 police) ali klikni posamezno črko vrst A–Z.</p>
+                </div>
+            `
+            : activeLetters.map((letter) => {
+                const rowCodes = qrApi.buildShelfCodes(layout, letter);
+                const rowActiveRacks = qrApi.RACKS.filter((r) => qrApi.getRackCount(layout, letter, r) > 0).length;
+                const rackTiles = qrApi.RACKS.map((rack) => {
+                    const cnt = qrApi.getRackCount(layout, letter, rack);
+                    const rackKey = `${letter}/${rack}`;
+                    const codes = qrApi.getShelfCodesForRack(letter, rack, cnt);
+                    const btns = [0, 1, 2, 3, 4, 5, 6].map((n) => `
+                        <button type="button"
+                                class="qr-shelf-btn ${n === 0 ? 'off' : ''} ${cnt === n ? 'active' : ''}"
+                                data-qr-rack="${rackKey}"
+                                data-count="${n}"
+                                title="${n === 0 ? 'Izključi regal' : `${n} polic (0–${n - 1})`}">${n}</button>
+                    `).join('');
+                    return `
+                        <div class="qr-rack-tile ${cnt > 0 ? 'active' : 'inactive'}">
+                            <div class="qr-rack-title">
+                                <span>Regal ${rackKey}</span>
+                                <span class="pill ${cnt > 0 ? 'info' : ''}" style="padding:2px 7px;font-size:11px;">${cnt > 0 ? `${cnt} pol.` : 'Izkl.'}</span>
+                            </div>
+                            <div class="qr-shelf-btns">${btns}</div>
+                            <div class="qr-codes-hint">${codes.length > 0 ? esc(codes.join(', ')) : 'Ni izbran'}</div>
+                        </div>
+                    `;
+                }).join('');
+
+                const quickBtns = [1, 2, 3, 4, 5, 6].map((n) => `
+                    <button type="button" class="btn btn-sm" data-qr-row-all="${letter}" data-count="${n}" title="Nastavi vse aktivne regale v vrsti ${letter} na ${n} polic">${n}</button>
+                `).join('');
+
+                return `
+                    <div class="qr-row-card">
+                        <div class="qr-row-head">
+                            <div>
+                                <strong style="font-size:15px;">Vrsta ${letter}</strong>
+                                <span class="muted" style="margin-left:8px;">${rowActiveRacks} regali · ${rowCodes.length} polic</span>
+                            </div>
+                            <div class="row-gap">
+                                <span class="muted" style="font-size:12px;">Vsi v ${letter}:</span>
+                                ${quickBtns}
+                                <button type="button" class="btn btn-sm" data-qr-row-pdf="${letter}" ${rowCodes.length === 0 ? 'disabled' : ''}>PDF ${letter} (${rowCodes.length})</button>
+                                <button type="button" class="btn btn-danger btn-sm" data-qr-row-off="${letter}" title="Izključi vrsto ${letter}">✕</button>
+                            </div>
+                        </div>
+                        <div class="qr-rack-grid">${rackTiles}</div>
+                    </div>
+                `;
+            }).join('');
+
+        return `
+            <div class="grid-2">
+                <div>
+                    <div class="card">
+                        <div class="card-head">
+                            <div>
+                                <h2 class="card-title">Hitra izbira obsega regalov</h2>
+                                <div class="muted">Vsak regal lahko ima od 0 do 6 polic (nivo 0–5, največ od A/0/0 do Z/5/5).</div>
+                            </div>
+                        </div>
+                        <div class="qr-range-grid" style="margin-bottom:12px;">
+                            <div class="field" style="margin-bottom:0;">
+                                <label for="qrLetterFrom">Vrsta od</label>
+                                <select id="qrLetterFrom">${qrApi.LETTERS.map((l) => `<option value="${l}" ${layout.letterFrom === l ? 'selected' : ''}>${l}</option>`).join('')}</select>
+                            </div>
+                            <div class="field" style="margin-bottom:0;">
+                                <label for="qrLetterTo">Vrsta do</label>
+                                <select id="qrLetterTo">${qrApi.LETTERS.map((l) => `<option value="${l}" ${layout.letterTo === l ? 'selected' : ''}>${l}</option>`).join('')}</select>
+                            </div>
+                            <div class="field" style="margin-bottom:0;">
+                                <label for="qrRackFrom">Regali od</label>
+                                <select id="qrRackFrom">${qrApi.RACKS.map((r) => `<option value="${r}" ${layout.rackFrom === r ? 'selected' : ''}>${r}</option>`).join('')}</select>
+                            </div>
+                            <div class="field" style="margin-bottom:0;">
+                                <label for="qrRackTo">Regali do</label>
+                                <select id="qrRackTo">${qrApi.RACKS.map((r) => `<option value="${r}" ${layout.rackTo === r ? 'selected' : ''}>${r}</option>`).join('')}</select>
+                            </div>
+                            <div class="field" style="margin-bottom:0;">
+                                <label for="qrDefShelves">Privzeto polic</label>
+                                <select id="qrDefShelves">${[1, 2, 3, 4, 5, 6].map((n) => `<option value="${n}" ${layout.defaultShelves === n ? 'selected' : ''}>${n} (0–${n - 1})</option>`).join('')}</select>
+                            </div>
+                        </div>
+                        <div class="row-gap" style="margin-bottom:14px;">
+                            <button type="button" class="btn btn-primary" id="btnQrApplyRange">Uporabi obseg</button>
+                            <button type="button" class="btn" id="btnQrResetDefault">Privzeto (A–R, 0–3, 3 pol.)</button>
+                            <button type="button" class="btn btn-danger" id="btnQrClearAll">Počisti vse</button>
+                        </div>
+                        <div class="muted" style="font-weight:700;margin-bottom:6px;">Hiter vklop / izklop posamezne vrste (A–Z):</div>
+                        <div class="qr-letter-bar">
+                            ${qrApi.LETTERS.map((l) => {
+                                const isOn = activeLetters.includes(l);
+                                return `<button type="button" class="qr-letter-chip ${isOn ? 'active' : ''}" data-qr-toggle="${l}">${l}</button>`;
+                            }).join('')}
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-head">
+                            <h2 class="card-title">Prilagoditev števila polic po regalu</h2>
+                            <span class="pill info">${activeLetters.length} vrst · ${totalRacks} regalov</span>
+                        </div>
+                        ${rowCardsHtml}
+                    </div>
+                </div>
+
+                <div class="qr-sticky-panel">
+                    <div class="card">
+                        <div class="card-head">
+                            <h2 class="card-title">Tisk 6 × 6 cm nalepk</h2>
+                            <span class="pill ok">${allCodes.length} strani</span>
+                        </div>
+                        <p class="muted" style="margin-top:0;">Vsaka polica dobi svojo 60 × 60 mm stran v PDF dokumentu (vsebina QR: <code>REGAL:A/0/0</code>).</p>
+                        ${allCodes.length > 0 ? `
+                            <div class="field">
+                                <label for="qrPreviewSelect">Predogled nalepke (6 × 6 cm)</label>
+                                <select id="qrPreviewSelect">
+                                    ${allCodes.map((c) => `<option value="${esc(c)}" ${c === previewCode ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div class="qr-preview-box" id="qrSvgPreviewHost"></div>
+                        ` : '<div class="muted" style="padding:18px 0;text-align:center;">Izberi vsaj eno polico za predogled.</div>'}
+                        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+                            <button type="button" class="btn btn-primary" id="btnQrDownloadAll" ${allCodes.length === 0 ? 'disabled' : ''}>
+                                📄 Prenesi PDF (${allCodes.length} nalepk · 6×6 cm)
+                            </button>
+                            <button type="button" class="btn" id="btnQrOpenPdfTab" ${allCodes.length === 0 ? 'disabled' : ''}>
+                                🖨️ Odpri PDF v novem zavihku za tisk
+                            </button>
+                        </div>
+                        ${allCodes.length > 0 ? `
+                            <details style="margin-top:12px;">
+                                <summary class="muted" style="cursor:pointer;font-weight:700;">Seznam vseh izbranih polic (${allCodes.length})</summary>
+                                <div class="qr-codes-hint" style="margin-top:8px;max-height:160px;overflow-y:auto;">${esc(allCodes.join(', '))}</div>
+                            </details>
+                        ` : ''}
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    function bindQrLabelsHandlers(container) {
+        const qrApi = getQrHelper();
+        if (!qrApi) return;
+
+        const rerenderKeepingScroll = () => {
+            const y = window.scrollY;
+            renderTabContent();
+            window.scrollTo(0, y);
+        };
+
+        if (state.shelfQrPreviewCode) {
+            renderQrPreviewAsync(state.shelfQrPreviewCode);
+        }
+
+        document.getElementById('btnQrApplyRange')?.addEventListener('click', () => {
+            const next = qrApi.applyRange(state.shelfQrLayout, {
+                letterFrom: document.getElementById('qrLetterFrom')?.value,
+                letterTo: document.getElementById('qrLetterTo')?.value,
+                rackFrom: document.getElementById('qrRackFrom')?.value,
+                rackTo: document.getElementById('qrRackTo')?.value,
+                defaultShelves: document.getElementById('qrDefShelves')?.value,
+            });
+            saveShelfQrLayout(next);
+            const cnt = qrApi.buildShelfCodes(next).length;
+            showToast(`Nastavljen obseg ${next.letterFrom}–${next.letterTo}, regali ${next.rackFrom}–${next.rackTo} (${cnt} nalepk).`);
+            rerenderKeepingScroll();
+        });
+
+        document.getElementById('btnQrResetDefault')?.addEventListener('click', () => {
+            const next = qrApi.createDefaultLayout();
+            saveShelfQrLayout(next);
+            showToast('Ponastavljeno na privzeti obseg (A–R, 0–3, 3 police).');
+            rerenderKeepingScroll();
+        });
+
+        document.getElementById('btnQrClearAll')?.addEventListener('click', () => {
+            saveShelfQrLayout(qrApi.clearLayout(state.shelfQrLayout));
+            showToast('Vsi regali počiščeni.');
+            rerenderKeepingScroll();
+        });
+
+        container.querySelectorAll('[data-qr-toggle]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                saveShelfQrLayout(qrApi.toggleLetter(state.shelfQrLayout, btn.dataset.qrToggle));
+                rerenderKeepingScroll();
+            });
+        });
+
+        container.querySelectorAll('[data-qr-rack]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const [letter, rackStr] = btn.dataset.qrRack.split('/');
+                const count = Number(btn.dataset.count || 0);
+                const rack = Number(rackStr || 0);
+                saveShelfQrLayout(qrApi.setRackShelves(state.shelfQrLayout, letter, rack, count));
+                if (count > 0) state.shelfQrPreviewCode = `${letter}/${rack}/0`;
+                rerenderKeepingScroll();
+            });
+        });
+
+        container.querySelectorAll('[data-qr-row-all]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const letter = btn.dataset.qrRowAll;
+                const count = Number(btn.dataset.count || 1);
+                saveShelfQrLayout(qrApi.setLetterAllRacks(state.shelfQrLayout, letter, count));
+                rerenderKeepingScroll();
+            });
+        });
+
+        container.querySelectorAll('[data-qr-row-off]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const letter = btn.dataset.qrRowOff;
+                saveShelfQrLayout(qrApi.setLetterAllRacks(state.shelfQrLayout, letter, 0));
+                rerenderKeepingScroll();
+            });
+        });
+
+        container.querySelectorAll('[data-qr-row-pdf]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const letter = btn.dataset.qrRowPdf;
+                const codes = qrApi.buildShelfCodes(state.shelfQrLayout, letter);
+                if (codes.length === 0) return;
+                const orig = btn.textContent;
+                btn.disabled = true;
+                btn.textContent = 'PDF...';
+                try {
+                    await qrApi.downloadPdf(codes, `QR_Nalepke_Vrsta_${letter}_6x6cm_${codes.length}x.pdf`);
+                    showToast(`Prenesen 6×6 cm PDF za vrsto ${letter} (${codes.length} strani).`);
+                } catch (err) {
+                    showToast(err.message || 'Napaka pri generiranju PDF.', 'err');
+                } finally {
+                    btn.disabled = false;
+                    btn.textContent = orig;
+                }
+            });
+        });
+
+        document.getElementById('qrPreviewSelect')?.addEventListener('change', (e) => {
+            state.shelfQrPreviewCode = e.target.value;
+            renderQrPreviewAsync(state.shelfQrPreviewCode);
+        });
+
+        document.getElementById('btnQrDownloadAll')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnQrDownloadAll');
+            const codes = qrApi.buildShelfCodes(state.shelfQrLayout);
+            if (codes.length === 0) return;
+            const orig = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Generiram 6×6 cm PDF...';
+            try {
+                await qrApi.downloadPdf(codes, `QR_Nalepke_Regali_6x6cm_${codes.length}x.pdf`);
+                showToast(`PDF s ${codes.length} nalepkami (6×6 cm) prenesen.`);
+            } catch (err) {
+                showToast(err.message || 'Napaka pri generiranju PDF.', 'err');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = orig;
+            }
+        });
+
+        document.getElementById('btnQrOpenPdfTab')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnQrOpenPdfTab');
+            const codes = qrApi.buildShelfCodes(state.shelfQrLayout);
+            if (codes.length === 0) return;
+            const orig = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Odpiram PDF...';
+            try {
+                await qrApi.openPdfInNewTab(codes);
+            } catch (err) {
+                showToast(err.message || 'Napaka pri odpiranju PDF.', 'err');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = orig;
+            }
+        });
+    }
+
     // --- TAB 5: POLICE & ŠKATLE ---
     function renderPoliceTab(container) {
         const pending = state.replenishments.filter((r) => r.status === 'pending');
         const completed = state.replenishments.filter((r) => r.status === 'completed');
         const isAdmin = state.user?.role === 'admin';
+        const qrTotalCount = getQrHelper() ? getQrHelper().buildShelfCodes(state.shelfQrLayout).length : 0;
 
         let subHtml = '';
         if (state.policeSubTab === 'replenish') {
@@ -2361,7 +2767,7 @@
                         `}
                 </div>
             `;
-        } else {
+        } else if (state.policeSubTab === 'warehouses') {
             subHtml = `
                 <div class="grid-2">
                     <div class="card">
@@ -2408,6 +2814,8 @@
                     ` : ''}
                 </div>
             `;
+        } else {
+            subHtml = buildQrLabelsSubTabHtml();
         }
 
         container.innerHTML = `
@@ -2415,6 +2823,7 @@
                 <button type="button" class="tab-btn ${state.policeSubTab === 'replenish' ? 'active' : ''}" data-psub="replenish">Dopolnitev polic (${pending.length})</button>
                 <button type="button" class="tab-btn ${state.policeSubTab === 'mixed' ? 'active' : ''}" data-psub="mixed">Mešane škatle (${state.mixedBoxes.length})</button>
                 <button type="button" class="tab-btn ${state.policeSubTab === 'warehouses' ? 'active' : ''}" data-psub="warehouses">Skladišča (${state.warehouses.length})</button>
+                <button type="button" class="tab-btn ${state.policeSubTab === 'qrlabels' ? 'active' : ''}" data-psub="qrlabels">🏷️ QR nalepke (6×6 cm · ${qrTotalCount})</button>
             </div>
             ${subHtml}
         `;
@@ -2425,6 +2834,11 @@
                 renderTabContent();
             });
         });
+
+        if (state.policeSubTab === 'qrlabels') {
+            bindQrLabelsHandlers(container);
+            return;
+        }
 
         document.getElementById('btnRepScan')?.addEventListener('click', () => {
             openCameraScanner({
@@ -2462,7 +2876,7 @@
             if (!btn) return;
             try {
                 await api('replenishment_complete', { method: 'POST', body: { id: Number(btn.dataset.repDone) } });
-                await loadPoliceData();
+                await Promise.all([refreshActiveData(), loadPoliceData()]);
                 updateTopBarMeta();
                 showToast('Dopolnitev označena kot zaključena.');
                 renderTabContent();

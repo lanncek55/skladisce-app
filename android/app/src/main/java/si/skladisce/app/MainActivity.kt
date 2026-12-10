@@ -49,6 +49,16 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        (application as SkladisceApplication).cloudSyncManager.onAppForegrounded()
+    }
+
+    override fun onPause() {
+        (application as SkladisceApplication).cloudSyncManager.onAppBackgrounded()
+        super.onPause()
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
             when (event.keyCode) {

@@ -16,9 +16,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MixedBoxEntity::class,
         ReplenishmentEntity::class,
         ReceivingSessionEntity::class,
-        ArticleBarcodeEntity::class
+        ArticleBarcodeEntity::class,
+        TombstoneEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -48,6 +49,37 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_tombstones` (
+                        `entityType` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `deletedAt` TEXT NOT NULL,
+                        `deletedBy` TEXT NOT NULL,
+                        PRIMARY KEY(`entityType`, `entityId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_tombstones_deletedAt` ON `sync_tombstones` (`deletedAt`)"
+                )
+                db.execSQL(
+                    "ALTER TABLE `replenishment_list` ADD COLUMN `syncUid` TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_replenishment_list_syncUid` ON `replenishment_list` (`syncUid`)"
+                )
+                db.execSQL(
+                    "UPDATE `replenishment_list` SET `syncUid` = `sku` || '|' || `targetShelf` || '|' || `createdAt` WHERE `syncUid` = ''"
+                )
+                db.execSQL(
+                    "ALTER TABLE `warehouses` ADD COLUMN `updatedAt` TEXT NOT NULL DEFAULT ''"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -55,7 +87,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "skladisce_native.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

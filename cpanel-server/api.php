@@ -696,6 +696,7 @@ try {
             'mergeStats' => [
                 'addedArticles'        => $stats['addedArticles'],
                 'updatedRecords'       => $stats['updatedRecords'],
+                'deletedRecords'       => $stats['deletedRecords'] ?? 0,
                 'addedLogs'            => $stats['addedLogs'],
                 'mixedBoxes'           => $stats['mixedBoxes'],
                 'replenishments'       => $stats['replenishments'],
@@ -877,6 +878,13 @@ try {
 
         $pdo->beginTransaction();
         try {
+            $stmtExArtTs = $pdo->prepare('SELECT last_updated FROM articles WHERE sku = ? LIMIT 1');
+            $stmtExArtTs->execute([$sku]);
+            $exArtTs = $stmtExArtTs->fetchColumn();
+            $nowMs = max(parse_iso_millis(iso_now()), $exArtTs !== false ? parse_iso_millis((string) $exArtTs) + 1 : 0);
+            $now   = format_iso_millis($nowMs);
+
+            clear_tombstone($pdo, 'article', $sku);
             db_upsert($pdo, 'articles', [
                 'sku'               => $sku,
                 'name'              => substr($name, 0, 190),
@@ -903,6 +911,7 @@ try {
                 );
                 for ($b = 1; $b <= $boxTotal; $b++) {
                     $sid = build_stock_id($sku, $b, $initShelf);
+                    clear_tombstone($pdo, 'stock_location', $sid);
                     $stmtGetSt->execute([$sid]);
                     $exCount = $stmtGetSt->fetchColumn();
                     $newCount = ($exCount !== false ? (int) $exCount : 0) + $initCount;
@@ -955,17 +964,56 @@ try {
         if ($sku === '') {
             json_error('Manjka šifra artikla (SKU).', 400);
         }
-        $stmtArt = $pdo->prepare('SELECT name FROM articles WHERE sku = ?');
+        $stmtArt = $pdo->prepare('SELECT name, last_updated FROM articles WHERE sku = ?');
         $stmtArt->execute([$sku]);
-        $artName = $stmtArt->fetchColumn();
-        if ($artName === false) {
+        $artRow = $stmtArt->fetch();
+        if (!$artRow) {
             json_error("Artikel {$sku} ne obstaja.", 404);
         }
+        $artName = (string) $artRow['name'];
 
         $actor = $auth['user']['username'];
-        $now   = iso_now();
+        $maxMs = max(parse_iso_millis(iso_now()), parse_iso_millis((string) ($artRow['last_updated'] ?? '')) + 1);
+        $byTag = "WEB:{$actor}";
         $pdo->beginTransaction();
         try {
+            $stmtStkIds = $pdo->prepare('SELECT id, last_updated FROM stock_locations WHERE sku = ?');
+            $stmtStkIds->execute([$sku]);
+            $stkRows = $stmtStkIds->fetchAll();
+            foreach ($stkRows as $sr) {
+                $maxMs = max($maxMs, parse_iso_millis((string) ($sr['last_updated'] ?? '')) + 1);
+            }
+            $stmtBcIds = $pdo->prepare('SELECT barcode, created_at FROM article_barcodes WHERE sku = ?');
+            $stmtBcIds->execute([$sku]);
+            $bcRows = $stmtBcIds->fetchAll();
+            foreach ($bcRows as $br) {
+                $maxMs = max($maxMs, parse_iso_millis((string) ($br['created_at'] ?? '')) + 1);
+            }
+            $stmtRepIds = $pdo->prepare('SELECT sync_uid, target_shelf, created_at, completed_at FROM replenishment_list WHERE sku = ?');
+            $stmtRepIds->execute([$sku]);
+            $repRows = $stmtRepIds->fetchAll();
+            foreach ($repRows as $rr) {
+                $maxMs = max(
+                    $maxMs,
+                    parse_iso_millis((string) ($rr['created_at'] ?? '')) + 1,
+                    parse_iso_millis((string) ($rr['completed_at'] ?? '')) + 1
+                );
+            }
+
+            $delAt = format_iso_millis($maxMs);
+            $now   = $delAt;
+            foreach ($stkRows as $sr) {
+                record_tombstone($pdo, 'stock_location', (string) $sr['id'], $delAt, $byTag);
+            }
+            foreach ($bcRows as $br) {
+                record_tombstone($pdo, 'barcode', (string) $br['barcode'], $delAt, $byTag);
+            }
+            foreach ($repRows as $rr) {
+                $rUid = canonical_rep_sync_uid($rr['sync_uid'] ?? '', $sku, (string) $rr['target_shelf'], (string) $rr['created_at']);
+                record_tombstone($pdo, 'replenishment', $rUid, $delAt, $byTag);
+            }
+            record_tombstone($pdo, 'article', $sku, $delAt, $byTag);
+
             $pdo->prepare('DELETE FROM stock_locations WHERE sku = ?')->execute([$sku]);
             $pdo->prepare('DELETE FROM article_barcodes WHERE sku = ?')->execute([$sku]);
             $pdo->prepare('DELETE FROM replenishment_list WHERE sku = ?')->execute([$sku]);
@@ -1064,8 +1112,10 @@ try {
                 $isPrimary = ((int) $chkP->fetchColumn() === 0) ? 1 : 0;
             }
 
-            $now   = iso_now();
+            $exTs  = $existing ? parse_iso_millis((string) ($existing['last_updated'] ?? '')) : 0;
+            $now   = format_iso_millis(max(parse_iso_millis(iso_now()), $exTs > 0 ? $exTs + 1 : 0));
             $actor = $auth['user']['username'];
+            clear_tombstone($pdo, 'stock_location', $sid);
             db_upsert($pdo, 'stock_locations', [
                 'id'           => $sid,
                 'sku'          => $sku,
@@ -1147,26 +1197,49 @@ try {
             $sku    = (string) $src['sku'];
             $boxNum = max(1, (int) $src['box_num']);
             $boxId  = !empty($src['box_id']) ? (string) $src['box_id'] : null;
-            $toWh   = trim((string) ($body['toWarehouse'] ?? '')) ?: infer_warehouse_from_shelf($toShelf);
             $destId = build_stock_id($sku, $boxNum, $toShelf, $boxId);
             if ($destId === $fromId) {
                 throw new InvalidArgumentException('Izvorna in ciljna polica sta enaki.');
             }
-
-            $stmtArt = $pdo->prepare('SELECT name FROM articles WHERE sku = ?');
+            $stmtArt = $pdo->prepare('SELECT name, primary_warehouse FROM articles WHERE sku = ?');
             $stmtArt->execute([$sku]);
-            $artName = (string) ($stmtArt->fetchColumn() ?: $sku);
+            $artRow  = $stmtArt->fetch();
+            $artName = (string) ($artRow['name'] ?? $sku);
+            $artPrimWh = trim((string) ($artRow['primary_warehouse'] ?? ''));
 
             $stmtSt->execute([$destId]);
             $dest = $stmtSt->fetch();
+            $reqToWh = trim((string) ($body['toWarehouse'] ?? ''));
+            $inferredWh = infer_warehouse_from_shelf($toShelf);
+            $srcWh = trim((string) ($src['warehouse'] ?? '')) ?: 'zgornje';
+            if ($reqToWh !== '') {
+                $toWh = $reqToWh;
+            } elseif ($dest) {
+                $toWh = (string) $dest['warehouse'];
+            } elseif ($inferredWh === 'trgovina') {
+                $toWh = 'trgovina';
+            } elseif ($srcWh !== 'trgovina') {
+                $toWh = $srcWh;
+            } else {
+                $toWh = ($artPrimWh !== '' && $artPrimWh !== 'trgovina') ? $artPrimWh : 'zgornje';
+            }
             $destOld = $dest ? (int) $dest['count'] : 0;
             $destNew = $destOld + $qty;
             $srcNew  = $srcCount - $qty;
-            $now     = iso_now();
+            $baseMoveMs = max(
+                parse_iso_millis(iso_now()),
+                parse_iso_millis((string) ($src['last_updated'] ?? '')) + 1,
+                $dest ? parse_iso_millis((string) ($dest['last_updated'] ?? '')) + 1 : 0
+            );
+            $tsOut   = format_iso_millis($baseMoveMs);
+            $tsIn    = format_iso_millis($baseMoveMs + 1);
             $actor   = $auth['user']['username'];
+            $devTag  = "WEB:{$actor}";
+
+            clear_tombstone($pdo, 'stock_location', $destId);
 
             $pdo->prepare('UPDATE stock_locations SET count = ?, last_updated = ? WHERE id = ?')
-                ->execute([$srcNew, $now, $fromId]);
+                ->execute([$srcNew, $tsOut, $fromId]);
 
             db_upsert($pdo, 'stock_locations', [
                 'id'           => $destId,
@@ -1177,28 +1250,43 @@ try {
                 'box_id'       => $boxId,
                 'count'        => $destNew,
                 'is_primary'   => $dest ? (int) $dest['is_primary'] : 0,
-                'last_updated' => $now,
+                'last_updated' => $tsIn,
             ], ['id']);
 
-            $moveLoc  = "{$src['shelf']} ➔ {$toShelf}";
-            $moveNote = $note !== '' ? $note : "Premik {$qty} kos (Šk.{$boxNum}): {$moveLoc}";
-            $dk = build_log_dedup_key($now, $sku, $boxNum, $moveLoc, 'move', $qty, "WEB:{$actor}");
-            $pdo->prepare(
+            $srcShelf = (string) $src['shelf'];
+            $moveLoc  = "{$srcShelf} ➔ {$toShelf}";
+            $moveNote = $note !== '' ? $note : "Premestitev med regali ({$qty}x Šk.{$boxNum}: {$moveLoc})";
+            $stmtInsMoveLog = $pdo->prepare(
                 'INSERT INTO logs (dedup_key, sku, item_name, box_num, shelf, change_type, change_amount, resulting_qty, note, device_id, user_name, timestamp)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            )->execute([
-                $dk,
+            );
+            $stmtInsMoveLog->execute([
+                build_log_dedup_key($tsOut, $sku, $boxNum, $srcShelf, 'out', -$qty, $devTag),
                 $sku,
                 $artName,
                 $boxNum,
-                $moveLoc,
-                'move',
+                $srcShelf,
+                'out',
+                -$qty,
+                $srcNew,
+                $moveNote,
+                $devTag,
+                $actor,
+                $tsOut,
+            ]);
+            $stmtInsMoveLog->execute([
+                build_log_dedup_key($tsIn, $sku, $boxNum, $toShelf, 'in', $qty, $devTag),
+                $sku,
+                $artName,
+                $boxNum,
+                $toShelf,
+                'in',
                 $qty,
                 $destNew,
                 $moveNote,
-                "WEB:{$actor}",
+                $devTag,
                 $actor,
-                $now,
+                $tsIn,
             ]);
 
             $meta = bump_server_sync_meta($pdo, $actor);
@@ -1265,7 +1353,11 @@ try {
             json_error("Artikel {$sku} ne obstaja v bazi strežnika.", 404);
         }
 
-        $now = iso_now();
+        $stmtExBcTs = $pdo->prepare('SELECT created_at FROM article_barcodes WHERE barcode = ? LIMIT 1');
+        $stmtExBcTs->execute([$barcode]);
+        $exBcTs = $stmtExBcTs->fetchColumn();
+        $now = format_iso_millis(max(parse_iso_millis(iso_now()), $exBcTs !== false ? parse_iso_millis((string) $exBcTs) + 1 : 0));
+        clear_tombstone($pdo, 'barcode', $barcode);
         db_upsert($pdo, 'article_barcodes', [
             'barcode'    => $barcode,
             'sku'        => $sku,
@@ -1292,9 +1384,25 @@ try {
         if ($barcode === '') {
             json_error('Manjka črtna koda.', 400);
         }
-        $pdo->prepare('DELETE FROM article_barcodes WHERE barcode = ?')->execute([$barcode]);
-        $meta = bump_server_sync_meta($pdo, $auth['user']['username']);
-        json_ok(['barcode' => $barcode, 'syncMeta' => $meta]);
+        $actor = $auth['user']['username'];
+        $pdo->beginTransaction();
+        try {
+            $stmtBcTs = $pdo->prepare('SELECT created_at FROM article_barcodes WHERE barcode = ? LIMIT 1');
+            $stmtBcTs->execute([$barcode]);
+            $exCreated = $stmtBcTs->fetchColumn();
+            $delMs = max(parse_iso_millis(iso_now()), $exCreated !== false ? parse_iso_millis((string) $exCreated) + 1 : 0);
+            $now   = format_iso_millis($delMs);
+            $pdo->prepare('DELETE FROM article_barcodes WHERE barcode = ?')->execute([$barcode]);
+            record_tombstone($pdo, 'barcode', $barcode, $now, "WEB:{$actor}");
+            $meta = bump_server_sync_meta($pdo, $actor);
+            $pdo->commit();
+            json_ok(['barcode' => $barcode, 'syncMeta' => $meta]);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
     // --- 10. POLICE, DOPOLNITEV & MEŠANE ŠKATLE ---
@@ -1305,6 +1413,7 @@ try {
         )->fetchAll();
         $items = array_map(fn($r) => [
             'id'              => (int) $r['id'],
+            'syncUid'         => canonical_rep_sync_uid($r['sync_uid'] ?? '', (string) $r['sku'], (string) $r['target_shelf'], (string) $r['created_at']),
             'sku'             => (string) $r['sku'],
             'name'            => (string) $r['name'],
             'neededQty'       => (int) $r['needed_qty'],
@@ -1348,11 +1457,13 @@ try {
         $stmtCur->execute([$sku, $targetShelf]);
         $curShelfQty = (int) ($stmtCur->fetchColumn() ?: 0);
 
-        $now = iso_now();
+        $now     = iso_now();
+        $syncUid = 'rep_web_' . (int) (microtime(true) * 1000) . '_' . random_int(1000, 9999);
         $pdo->prepare(
-            'INSERT INTO replenishment_list (sku, name, needed_qty, current_shelf_qty, target_shelf, warehouse, source_location, box_id, status, transferred_qty, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)'
+            'INSERT INTO replenishment_list (sync_uid, sku, name, needed_qty, current_shelf_qty, target_shelf, warehouse, source_location, box_id, status, transferred_qty, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)'
         )->execute([
+            $syncUid,
             $sku,
             (string) $artName,
             $neededQty,
@@ -1369,6 +1480,7 @@ try {
         json_ok([
             'item' => [
                 'id'              => $id,
+                'syncUid'         => $syncUid,
                 'sku'             => $sku,
                 'name'            => (string) $artName,
                 'neededQty'       => $neededQty,
@@ -1390,26 +1502,149 @@ try {
         if ($id <= 0) {
             json_error('Manjka ID zahteve za dopolnitev.', 400);
         }
-        $stmt = $pdo->prepare('SELECT * FROM replenishment_list WHERE id = ?');
-        $stmt->execute([$id]);
-        $row = $stmt->fetch();
-        if (!$row) {
-            json_error('Zahteva za dopolnitev ne obstaja.', 404);
+
+        $actor  = $auth['user']['username'];
+        $devTag = "WEB:{$actor}";
+        $pdo->beginTransaction();
+        try {
+            $stmt = $pdo->prepare('SELECT * FROM replenishment_list WHERE id = ?');
+            $stmt->execute([$id]);
+            $row = $stmt->fetch();
+            if (!$row) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                json_error('Zahteva za dopolnitev ne obstaja.', 404);
+            }
+            if ((string) $row['status'] === 'completed') {
+                $pdo->commit();
+                json_ok(['id' => $id, 'alreadyCompleted' => true, 'syncMeta' => get_sync_meta_info($pdo)]);
+            }
+
+            $sku         = (string) $row['sku'];
+            $artName     = (string) $row['name'];
+            $targetShelf = trim((string) $row['target_shelf']) ?: 'Prodajne police';
+            $transferred = isset($body['transferredQty']) ? max(1, (int) $body['transferredQty']) : max(1, (int) $row['needed_qty']);
+
+            $stmtSrcStocks = $pdo->prepare(
+                "SELECT * FROM stock_locations WHERE sku = ? AND warehouse != 'trgovina' AND count > 0 ORDER BY is_primary DESC, count DESC, id ASC"
+            );
+            $stmtSrcStocks->execute([$sku]);
+            $srcRows   = $stmtSrcStocks->fetchAll();
+            $remaining = $transferred;
+            $seq       = 0;
+            $stmtUpdSt = $pdo->prepare('UPDATE stock_locations SET count = ?, last_updated = ? WHERE id = ?');
+            $stmtInsLog = $pdo->prepare(
+                'INSERT INTO logs (dedup_key, sku, item_name, box_num, shelf, change_type, change_amount, resulting_qty, note, device_id, user_name, timestamp)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+
+            foreach ($srcRows as $st) {
+                if ($remaining <= 0) {
+                    break;
+                }
+                $curCnt = (int) $st['count'];
+                if ($curCnt <= 0) {
+                    continue;
+                }
+                $deduct    = min($curCnt, $remaining);
+                $remaining -= $deduct;
+                $newSrc    = $curCnt - $deduct;
+                $tsOut     = iso_with_seq(++$seq);
+                $stShelf   = (string) $st['shelf'];
+                $stBox     = max(1, (int) $st['box_num']);
+                $stmtUpdSt->execute([$newSrc, $tsOut, (string) $st['id']]);
+                $stmtInsLog->execute([
+                    build_log_dedup_key($tsOut, $sku, $stBox, $stShelf, 'out', -$deduct, $devTag),
+                    $sku,
+                    $artName,
+                    $stBox,
+                    $stShelf,
+                    'out',
+                    -$deduct,
+                    $newSrc,
+                    "Dopolnitev police ({$stShelf} ➔ {$targetShelf}, -{$deduct} kos)",
+                    $devTag,
+                    $actor,
+                    $tsOut,
+                ]);
+            }
+
+            $destId = build_stock_id($sku, 1, $targetShelf);
+            clear_tombstone($pdo, 'stock_location', $destId);
+            $stmtDest = $pdo->prepare('SELECT * FROM stock_locations WHERE id = ?');
+            $stmtDest->execute([$destId]);
+            $destRow = $stmtDest->fetch();
+            $destOld = $destRow ? max(0, (int) $destRow['count']) : 0;
+            $destNew = $destOld + $transferred;
+            $tsIn    = iso_with_seq(++$seq);
+
+            db_upsert($pdo, 'stock_locations', [
+                'id'           => $destId,
+                'sku'          => $sku,
+                'box_num'      => 1,
+                'shelf'        => $targetShelf,
+                'warehouse'    => 'trgovina',
+                'box_id'       => null,
+                'count'        => $destNew,
+                'is_primary'   => 1,
+                'last_updated' => $tsIn,
+            ], ['id']);
+
+            $stmtInsLog->execute([
+                build_log_dedup_key($tsIn, $sku, 1, $targetShelf, 'in', $transferred, $devTag),
+                $sku,
+                $artName,
+                1,
+                $targetShelf,
+                'in',
+                $transferred,
+                $destNew,
+                "Dopolnitev police v prodajalni (+{$transferred} kos)",
+                $devTag,
+                $actor,
+                $tsIn,
+            ]);
+
+            $now = iso_with_seq(++$seq);
+            $pdo->prepare("UPDATE replenishment_list SET status = 'completed', transferred_qty = ?, completed_at = ? WHERE id = ?")
+                ->execute([$transferred, $now, $id]);
+
+            $meta = bump_server_sync_meta($pdo, $actor);
+            $pdo->commit();
+            json_ok(['id' => $id, 'transferredQty' => $transferred, 'destStockId' => $destId, 'destCount' => $destNew, 'syncMeta' => $meta]);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
         }
-        $transferred = isset($body['transferredQty']) ? max(0, (int) $body['transferredQty']) : (int) $row['needed_qty'];
-        $now = iso_now();
-        $pdo->prepare("UPDATE replenishment_list SET status = 'completed', transferred_qty = ?, completed_at = ? WHERE id = ?")
-            ->execute([$transferred, $now, $id]);
-        $meta = bump_server_sync_meta($pdo, $auth['user']['username']);
-        json_ok(['id' => $id, 'syncMeta' => $meta]);
     }
 
     if ($action === 'replenishment_clear' && $method === 'POST') {
-        $auth = require_auth($pdo, $cfg, false, true, $body);
-        $stmt = $pdo->prepare("DELETE FROM replenishment_list WHERE status = 'completed'");
-        $stmt->execute();
-        $meta = bump_server_sync_meta($pdo, $auth['user']['username']);
-        json_ok(['cleared' => $stmt->rowCount(), 'syncMeta' => $meta]);
+        $auth  = require_auth($pdo, $cfg, false, true, $body);
+        $actor  = $auth['user']['username'];
+        $nowMs  = parse_iso_millis(iso_now());
+        $pdo->beginTransaction();
+        try {
+            $doneRows = $pdo->query("SELECT sync_uid, sku, target_shelf, created_at, completed_at FROM replenishment_list WHERE status = 'completed'")->fetchAll();
+            foreach ($doneRows as $dr) {
+                $rUid  = canonical_rep_sync_uid($dr['sync_uid'] ?? '', (string) $dr['sku'], (string) $dr['target_shelf'], (string) $dr['created_at']);
+                $rowMs = max($nowMs, parse_iso_millis((string) $dr['created_at']) + 1, parse_iso_millis((string) ($dr['completed_at'] ?? '')) + 1);
+                record_tombstone($pdo, 'replenishment', $rUid, format_iso_millis($rowMs), "WEB:{$actor}");
+            }
+            $stmt = $pdo->prepare("DELETE FROM replenishment_list WHERE status = 'completed'");
+            $stmt->execute();
+            $cleared = $stmt->rowCount();
+            $meta = $cleared > 0 ? bump_server_sync_meta($pdo, $actor) : get_sync_meta_info($pdo);
+            $pdo->commit();
+            json_ok(['cleared' => $cleared, 'syncMeta' => $meta]);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
     if ($action === 'mixed_boxes' && $method === 'GET') {
@@ -1448,15 +1683,18 @@ try {
             $color = '#38bdf8';
         }
         $isStore = !empty($body['isStore']) ? 1 : 0;
+        $now = iso_now();
+        clear_tombstone($pdo, 'warehouse', $slug);
         db_upsert($pdo, 'warehouses', [
             'id'         => $slug,
             'name'       => substr($name, 0, 140),
             'is_store'   => $isStore,
             'is_default' => 0,
             'color_hex'  => $color,
+            'updated_at' => $now,
         ], ['id']);
         $meta = bump_server_sync_meta($pdo, $auth['user']['username']);
-        json_ok(['warehouse' => ['id' => $slug, 'name' => $name, 'isStore' => $isStore === 1, 'colorHex' => $color], 'syncMeta' => $meta], 201);
+        json_ok(['warehouse' => ['id' => $slug, 'name' => $name, 'isStore' => $isStore === 1, 'colorHex' => $color, 'updatedAt' => $now], 'syncMeta' => $meta], 201);
     }
 
     // --- 11. ADMIN NAPREDNO (VZORČNI PODATKI ONEMOGOČENI, VARNOSTNI DNEVNIK, PREKLIC ŽETONOV, IZBRIS BAZE) ---
@@ -1504,6 +1742,7 @@ try {
                 'mixed_boxes',
                 'replenishment_list',
                 'receiving_sessions',
+                'sync_tombstones',
             ];
             foreach ($tablesToWipe as $tbl) {
                 $pdo->exec("DELETE FROM {$tbl}");

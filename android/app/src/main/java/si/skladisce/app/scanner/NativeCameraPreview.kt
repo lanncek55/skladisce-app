@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
 import kotlin.math.max
 
-private data class ViewBox(
+internal data class ViewBox(
     val left: Float,
     val top: Float,
     val right: Float,
@@ -67,7 +67,7 @@ private data class ViewBox(
     val centerY: Float get() = (top + bottom) / 2f
 }
 
-private fun projectTargetBox(
+internal fun projectTargetBox(
     rect: NormRect,
     viewW: Float,
     viewH: Float,
@@ -82,10 +82,12 @@ private fun projectTargetBox(
 
     val padX = rect.width * 0.08f
     val padY = rect.height * 0.14f
-    val nl = (rect.left - padX).coerceIn(0f, 1f)
-    val nt = (rect.top - padY).coerceIn(0f, 1f)
-    val nw = (rect.width + padX * 2f).coerceIn(0.05f, 1f - nl)
-    val nh = (rect.height + padY * 2f).coerceIn(0.04f, 1f - nt)
+    val nl = (rect.left - padX).coerceIn(0f, 0.95f)
+    val nt = (rect.top - padY).coerceIn(0f, 0.96f)
+    val maxNw = (1f - nl).coerceAtLeast(0.05f)
+    val maxNh = (1f - nt).coerceAtLeast(0.04f)
+    val nw = (rect.width + padX * 2f).coerceIn(0.05f, maxNw)
+    val nh = (rect.height + padY * 2f).coerceIn(0.04f, maxNh)
 
     val left = (offX + nl * renderW).coerceIn(6f, (viewW - 42f).coerceAtLeast(6f))
     val top = (offY + nt * renderH).coerceIn(6f, (viewH - 36f).coerceAtLeast(6f))
@@ -369,7 +371,7 @@ fun NativeCameraPreview(
                     )
 
                     if (target.isPrimary) {
-                        val cLen = 22f
+                        val cLen = minOf(22f, vb.width / 2f, vb.height / 2f)
                         val cc = Color(0xFF34D399)
                         drawLine(cc, Offset(vb.left, vb.top + cLen), Offset(vb.left, vb.top), 7f, StrokeCap.Round)
                         drawLine(cc, Offset(vb.left, vb.top), Offset(vb.left + cLen, vb.top), 7f, StrokeCap.Round)

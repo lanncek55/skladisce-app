@@ -329,110 +329,69 @@ object PdfReportGenerator {
     }
 
     /**
-     * Generira PDF s 48 QR nalepkami za regale in stene skladišča (identično razdelitvi R1-R6 + SZ/SS/SL1/SL2)
+     * Generira 6x6 cm (60x60 mm) PDF nalepke za izbrane police regalov (A/0/0 – Z/5/5), vsaka na svoji strani.
      */
-    fun exportShelfQrLabelsPdf(context: Context): ExportedFileResult {
-        data class ShelfLocDef(val code: String, val rack: String, val side: String, val shelf: String)
+    fun exportShelfQrLabels6x6Pdf(context: Context, shelfCodes: List<String>): ExportedFileResult {
+        val parsedList = shelfCodes.mapNotNull { ShelfQrLayoutHelper.parseShelfCode(it) }
+        require(parsedList.isNotEmpty()) { "Izberi vsaj eno polico za tisk QR nalepk." }
 
-        val locations = mutableListOf<ShelfLocDef>()
-        for (r in 1..6) {
-            for (side in listOf("A", "B")) {
-                val sideName = if (side == "A") "Stran A (Sever / Zgoraj)" else "Stran B (Jug / Spodaj)"
-                for (s in 1..3) {
-                    val shelfName = when (s) {
-                        1 -> "Spodnja polica (P1)"
-                        2 -> "Srednja polica (P2)"
-                        else -> "Zgornja polica (P3)"
-                    }
-                    locations.add(ShelfLocDef("R$r-$side-P$s", "Regal $r", sideName, shelfName))
-                }
-            }
-        }
-        val walls = listOf(
-            "SZ" to "Stena Zgoraj",
-            "SS" to "Stena Spodaj",
-            "SL1" to "Stena Levo (Nad vrati)",
-            "SL2" to "Stena Levo (Pod vrati)"
-        )
-        for ((id, name) in walls) {
-            for (s in 1..3) {
-                val shelfName = when (s) {
-                    1 -> "Spodnja polica (P1)"
-                    2 -> "Srednja polica (P2)"
-                    else -> "Zgornja polica (P3)"
-                }
-                locations.add(ShelfLocDef("$id-P$s", name, "Enojni regal ob kletki", shelfName))
-            }
-        }
-
+        val sidePt = kotlin.math.round(60f * MM_TO_PT).toInt() // 170 pt (~60 mm)
         val doc = PdfDocument()
-        val cardW = 90f * MM_TO_PT
-        val cardH = 82f * MM_TO_PT
-        val marginX = 11f * MM_TO_PT
-        val marginY = 16f * MM_TO_PT
-        val gapX = 8f * MM_TO_PT
-        val gapY = 8f * MM_TO_PT
-        val cardsPerPage = 6
 
-        val borderPaint = Paint().apply {
-            color = Color.rgb(180, 185, 195)
+        val outerPaint = Paint().apply {
+            color = Color.BLACK
             style = Paint.Style.STROKE
-            strokeWidth = 1f
+            strokeWidth = 1.2f
         }
-        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#0F172A")
-            textSize = 18f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
+        val headBg = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
         }
-        val rackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#334155")
-            textSize = 11f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-        }
-        val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#64748B")
+        val headTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
             textSize = 9.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
+        val codeTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 23f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val qrPaint = Paint().apply {
+            isFilterBitmap = false
+            isAntiAlias = false
+        }
 
-        var currentPage: PdfDocument.Page? = null
-        var canvas: Canvas? = null
+        parsedList.forEachIndexed { index, parsed ->
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(sidePt, sidePt, index + 1).create())
+            val c = page.canvas
+            c.drawColor(Color.WHITE)
 
-        locations.forEachIndexed { index, loc ->
-            val posInPage = index % cardsPerPage
-            if (posInPage == 0) {
-                currentPage?.let { doc.finishPage(it) }
-                val pNum = (index / cardsPerPage) + 1
-                currentPage = doc.startPage(PdfDocument.PageInfo.Builder(A4_W, A4_H, pNum).create())
-                canvas = currentPage!!.canvas.apply { drawColor(Color.WHITE) }
-            }
-            val c = canvas ?: return@forEachIndexed
-            val col = posInPage % 2
-            val row = posInPage / 2
-            val x = marginX + col * (cardW + gapX)
-            val y = marginY + row * (cardH + gapY)
+            // Zunanji črni okvir (6 pt rob)
+            c.drawRect(RectF(6f, 6f, sidePt - 6f, sidePt - 6f), outerPaint)
 
-            c.drawRoundRect(RectF(x, y, x + cardW, y + cardH), 8f, 8f, borderPaint)
+            // Zgornja črna glava
+            c.drawRect(RectF(6f, 6f, sidePt - 6f, 26f), headBg)
+            c.drawText(parsed.headerText, sidePt / 2f, 19.5f, headTxt)
 
-            val cx = x + cardW / 2f
-            c.drawText(loc.rack, cx, y + 22f, rackPaint)
-            c.drawText("${loc.side} • ${loc.shelf}", cx, y + 36f, detailPaint)
-
-            val qrBmp = QrBarcodeGenerator.generateQrBitmap("REGAL:${loc.code}", 220)
+            // Ostra QR koda (REGAL:A/0/0) na sredini
+            val qrBmp = QrBarcodeGenerator.generateQrBitmap(parsed.qrContent, 360)
             if (qrBmp != null) {
-                val qrSize = 42f * MM_TO_PT
-                val qrLeft = cx - qrSize / 2f
-                val qrTop = y + 44f
-                c.drawBitmap(qrBmp, null, RectF(qrLeft, qrTop, qrLeft + qrSize, qrTop + qrSize), null)
+                val qrSize = 104f
+                val qrLeft = (sidePt - qrSize) / 2f
+                val qrTop = 31f
+                c.drawBitmap(qrBmp, null, RectF(qrLeft, qrTop, qrLeft + qrSize, qrTop + qrSize), qrPaint)
                 qrBmp.recycle()
             }
-            c.drawText(loc.code, cx, y + cardH - 18f, codePaint)
-        }
-        currentPage?.let { doc.finishPage(it) }
 
-        return writePdfAndShare(context, doc, "QR_Nalepke_48_Polic_${dateStamp()}.pdf")
+            // Spodnji veliki napis (npr. A/0/0)
+            c.drawText(parsed.code, sidePt / 2f, 157f, codeTxt)
+            doc.finishPage(page)
+        }
+
+        return writePdfAndShare(context, doc, "QR_Nalepke_Regali_6x6cm_${parsedList.size}x_${dateStamp()}.pdf")
     }
 
     /**

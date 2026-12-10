@@ -130,10 +130,14 @@ class WarehouseOcrParserTest {
         assertEquals("3670619", parsedReceipt.items[1].sku)
         assertEquals(2, parsedReceipt.items[1].qty)
 
-        assertTrue(WarehouseOcrParser.isShelfQRCode("REGAL:R1-A-P1"))
-        val sh = WarehouseOcrParser.parseShelfQR("REGAL:R1-A-P1")
-        assertEquals("R1-A-P1", sh.code)
-        assertTrue(sh.displayName.contains("Regal 1"))
+        assertTrue(WarehouseOcrParser.isShelfQRCode("REGAL:A/0/0"))
+        assertTrue(WarehouseOcrParser.isShelfQRCode("z/5/5"))
+        assertFalse(WarehouseOcrParser.isShelfQRCode("A/6/0"))
+        val sh = WarehouseOcrParser.parseShelfQR("REGAL:A/0/0")
+        assertEquals("A/0/0", sh.code)
+        assertTrue(sh.displayName.contains("Regal A/0"))
+        val shLower = WarehouseOcrParser.parseShelfQR("r/3/2")
+        assertEquals("R/3/2", shLower.code)
 
         assertEquals("104", WarehouseOcrParser.parseMixedBoxBarcode("BOX-104"))
         assertNull(WarehouseOcrParser.parseMixedBoxBarcode("5713370040018"))

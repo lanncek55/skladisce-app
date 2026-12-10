@@ -422,9 +422,34 @@ class BleMeshSyncManager(
                                 serverIncomingBuffer.toByteArray().also { serverIncomingBuffer.reset() }
                             }
                             val peerJson = decompress(rawBytes)
-                            handleServerReceivedJson(peerJson)
                             lastSyncWithPeer[device.address] = System.currentTimeMillis()
-                            streamChunkedNotification(device, myPayloadCompressed, SERVER_EOF)
+                            // Najprej združi podatke od bližnje naprave in sestavi svež paket (vključno z brisanji/tombstones), nato pošlji nazaj
+                            scope.launch {
+                                val res = if (peerJson.isNotBlank()) {
+                                    runCatching { repository.mergeSyncPayloadJson(peerJson) }.getOrNull()
+                                } else null
+                                runCatching {
+                                    val freshJson = repository.getSyncPayloadJson()
+                                    val header = prefs.getSyncHeaderInfo()
+                                    myDeviceId = header.deviceId
+                                    myStateHash = header.stateHash
+                                    myPayloadCompressed = compress(freshJson)
+                                }
+                                if (res != null) {
+                                    mainHandler.post {
+                                        _status.value = _status.value.copy(
+                                            state = BleMeshState.SYNCED,
+                                            lastPeerId = "peer",
+                                            lastSyncTimeMs = System.currentTimeMillis(),
+                                            statusMessage = "Samodejno usklajeno (+${res.addedArticles} novih)"
+                                        )
+                                        _events.tryEmit(BleSyncEvent.AutoMerged("peer", res))
+                                        stopAutoAdvertising()
+                                        startAutoAdvertising()
+                                    }
+                                }
+                                streamChunkedNotification(device, myPayloadCompressed, SERVER_EOF)
+                            }
                         }
 
                         bytes.contentEquals(MANUAL_START) -> {

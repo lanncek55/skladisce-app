@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -21,11 +22,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import si.skladisce.app.data.SyncPrefs
 import si.skladisce.app.data.WarehouseRepository
+import si.skladisce.app.data.model.WarehouseBusinessLogic
 import java.util.concurrent.TimeUnit
 
 enum class CloudSyncState {
@@ -73,6 +76,8 @@ class CloudSyncManager(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private var debounceJob: Job? = null
+    private var foregroundPollJob: Job? = null
+    private var lastStatusCheckElapsedMs: Long = 0L
     private var started = false
     private var lastSyncedFlag = false
 
@@ -96,6 +101,7 @@ class CloudSyncManager(
     fun start() {
         if (started) return
         started = true
+        WarehouseBusinessLogic.clockOffsetMs = prefs.serverClockOffsetMs
         runCatching { connectivityManager.registerDefaultNetworkCallback(networkCallback) }
         refreshStatusSnapshot()
         schedulePeriodicSync()
@@ -103,6 +109,56 @@ class CloudSyncManager(
         if (prefs.isCloudLoggedIn && prefs.cloudAutoSyncEnabled && isCurrentlyOnline()) {
             scheduleDebouncedForegroundSync(delayMs = 1500L, trigger = "startup")
         }
+    }
+
+    fun onAppForegrounded() {
+        if (!prefs.isCloudLoggedIn || !prefs.cloudAutoSyncEnabled) return
+        foregroundPollJob?.cancel()
+        foregroundPollJob = scope.launch {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val shouldImmediate = !lastSyncedFlag ||
+                prefs.pendingCloudSync ||
+                (nowElapsed - lastStatusCheckElapsedMs >= 8_000L)
+            if (shouldImmediate) {
+                pollSyncStatusIfNeeded()
+            }
+            while (isActive) {
+                delay(25_000L)
+                pollSyncStatusIfNeeded()
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        foregroundPollJob?.cancel()
+        foregroundPollJob = null
+    }
+
+    private suspend fun pollSyncStatusIfNeeded() {
+        if (!prefs.isCloudLoggedIn || !prefs.cloudAutoSyncEnabled || !isCurrentlyOnline()) return
+        if (syncMutex.isLocked) return
+        lastStatusCheckElapsedMs = SystemClock.elapsedRealtime()
+        runCatching {
+            val tBefore = System.currentTimeMillis()
+            val status = CloudApiClient.checkSyncStatus(prefs.serverUrl, prefs.cloudToken)
+            val tAfter = System.currentTimeMillis()
+            calibrateClockOffset(status.serverTime, tBefore, tAfter)
+
+            val wipeChanged = status.lastWipeAt.isNotBlank() && status.lastWipeAt != prefs.lastKnownWipeAt
+            val hashChanged = status.hashHex.isNotBlank() && status.hashHex != prefs.lastServerHash
+            if (prefs.pendingCloudSync || wipeChanged || hashChanged) {
+                syncNow("remote_change")
+            }
+        }
+    }
+
+    private fun calibrateClockOffset(serverTimeIso: String, reqStartMs: Long, reqEndMs: Long) {
+        val srvMs = WarehouseRepository.parseIsoMillis(serverTimeIso)
+        if (srvMs <= 0L) return
+        val rttMid = reqStartMs + ((reqEndMs - reqStartMs).coerceAtLeast(0L) / 2L)
+        val offset = srvMs - rttMid
+        prefs.serverClockOffsetMs = offset
+        WarehouseBusinessLogic.clockOffsetMs = offset
     }
 
     fun isCurrentlyOnline(): Boolean {
@@ -136,11 +192,14 @@ class CloudSyncManager(
             return
         }
         prefs.markCloudPendingMutation()
-        enqueueImmediatePushWork()
         val online = isCurrentlyOnline()
         refreshStatusSnapshot(onlineOverride = online)
         if (online && prefs.cloudAutoSyncEnabled) {
-            scheduleDebouncedForegroundSync(delayMs = 2200L, trigger = "local_mutation")
+            // Sprednji debounce združi zaporedne skene v 1 klic; WorkManager z zamikom pa služi kot varnostno sidro ob zaprtju aplikacije
+            scheduleDebouncedForegroundSync(delayMs = 1500L, trigger = "local_mutation")
+            enqueuePushWork(delaySeconds = 15L)
+        } else {
+            enqueuePushWork(delaySeconds = 0L)
         }
     }
 
@@ -152,20 +211,28 @@ class CloudSyncManager(
         }
     }
 
-    private fun enqueueImmediatePushWork() {
+    private fun enqueuePushWork(delaySeconds: Long = 0L) {
         runCatching {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
-            val work = OneTimeWorkRequestBuilder<CloudSyncWorker>()
+            val builder = OneTimeWorkRequestBuilder<CloudSyncWorker>()
                 .setConstraints(constraints)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                .build()
+            if (delaySeconds > 0L) {
+                builder.setInitialDelay(delaySeconds, TimeUnit.SECONDS)
+            }
             WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK_UNIQUE_PUSH,
                 ExistingWorkPolicy.REPLACE,
-                work
+                builder.build()
             )
+        }
+    }
+
+    private fun cancelPushWork() {
+        runCatching {
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_UNIQUE_PUSH)
         }
     }
 
@@ -204,6 +271,7 @@ class CloudSyncManager(
         return runCatching {
             val cleanUrl = CloudApiClient.validateAndNormalizeServerUrl(rawUrl)
             val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Skladišče" }
+            val tBefore = System.currentTimeMillis()
             val loginRes = CloudApiClient.login(
                 rawServerUrl = cleanUrl,
                 username = username,
@@ -211,6 +279,9 @@ class CloudSyncManager(
                 deviceId = prefs.getDeviceId(),
                 deviceName = devName
             )
+            val tAfter = System.currentTimeMillis()
+            calibrateClockOffset(loginRes.serverTime, tBefore, tAfter)
+
             prefs.serverUrl = cleanUrl
             prefs.cloudToken = loginRes.token
             prefs.cloudUsername = loginRes.username
@@ -220,6 +291,7 @@ class CloudSyncManager(
             schedulePeriodicSync()
 
             val syncRes = syncNow("initial_login")
+            onAppForegrounded()
             if (syncRes.ok) {
                 CloudSyncOutcome(ok = true, message = "Prijava in sinhronizacija uspešni (${loginRes.displayName}).")
             } else {
@@ -234,12 +306,11 @@ class CloudSyncManager(
     suspend fun logout() {
         val url = prefs.serverUrl
         val tok = prefs.cloudToken
+        onAppBackgrounded()
         runCatching { CloudApiClient.logout(url, tok) }
         prefs.clearCloudSession(keepUrl = true)
         lastSyncedFlag = false
-        runCatching {
-            WorkManager.getInstance(context).cancelUniqueWork(WORK_UNIQUE_PUSH)
-        }
+        cancelPushWork()
         refreshStatusSnapshot()
     }
 
@@ -261,19 +332,25 @@ class CloudSyncManager(
         val online = isCurrentlyOnline()
         if (!online) {
             refreshStatusSnapshot(onlineOverride = false)
-            enqueueImmediatePushWork()
+            enqueuePushWork(delaySeconds = 0L)
             return CloudSyncOutcome(ok = false, message = "Ni omrežnega signala. Spremembe bodo poslane samodejno ob povrnitvi signala.")
         }
 
         return syncMutex.withLock {
+            lastStatusCheckElapsedMs = SystemClock.elapsedRealtime()
             _status.value = buildSnapshot(
                 isOnline = true,
                 stateOverride = CloudSyncState.SYNCING,
                 msgOverride = "Sinhroniziram s strežnikom..."
             )
             try {
+                // Zajemi zaporedno številko lokalnih mutacij PRED pošiljanjem, da ne pobrišemo vmesnih sprememb med klicem HTTP
+                val seqBeforeSync = prefs.localMutationSeq
+                val reqStartMs = System.currentTimeMillis()
                 val payload = repository.getCloudSyncPayloadJson()
                 val res = CloudApiClient.sync(prefs.serverUrl, prefs.cloudToken, payload)
+                val reqEndMs = System.currentTimeMillis()
+                calibrateClockOffset(res.serverTime, reqStartMs, reqEndMs)
 
                 val srvWipeMs = WarehouseRepository.parseIsoMillis(res.serverLastWipeAt)
                 val localWipeMs = WarehouseRepository.parseIsoMillis(prefs.lastKnownWipeAt)
@@ -287,17 +364,32 @@ class CloudSyncManager(
                     prefs.lastKnownWipeAt = res.serverLastWipeAt
                 }
 
-                prefs.clearCloudPending()
                 prefs.lastCloudSyncAt = res.serverTime
                 if (res.serverHash.isNotBlank()) {
                     prefs.lastServerHash = res.serverHash
                 }
                 lastSyncedFlag = true
 
+                val hasMidFlightChanges = !remoteWipeApplied && prefs.localMutationSeq > seqBeforeSync
+                if (!hasMidFlightChanges) {
+                    prefs.clearCloudPending()
+                    cancelPushWork()
+                } else {
+                    val remaining = (prefs.localMutationSeq - seqBeforeSync).toInt().coerceAtLeast(1)
+                    prefs.updateRemainingPending(remaining)
+                    if (prefs.cloudAutoSyncEnabled) {
+                        scheduleDebouncedForegroundSync(delayMs = 800L, trigger = "mid_flight_followup")
+                        enqueuePushWork(delaySeconds = 15L)
+                    } else {
+                        enqueuePushWork(delaySeconds = 0L)
+                    }
+                }
+
+                val delPart = if (merge.deletedRecords > 0) ", -${merge.deletedRecords} izbr." else ""
                 val summaryMsg = if (remoteWipeApplied) {
                     "Sinhronizirano: strežniška baza je bila izbrisana; lokalni podatki so usklajeni."
                 } else {
-                    "Sinhronizirano ($trigger): +${merge.addedArticles} art., ${merge.updatedRecords} posodobitev, +${merge.addedLogs} premikov."
+                    "Sinhronizirano ($trigger): +${merge.addedArticles} art., ${merge.updatedRecords} posodobitev$delPart, +${merge.addedLogs} premikov."
                 }
                 _status.value = buildSnapshot(
                     isOnline = true,
@@ -315,7 +407,7 @@ class CloudSyncManager(
                 CloudSyncOutcome(ok = false, authExpired = true, message = authErr.message ?: "Potrebna prijava.")
             } catch (e: Exception) {
                 if (prefs.pendingCloudSync) {
-                    enqueueImmediatePushWork()
+                    enqueuePushWork(delaySeconds = 0L)
                 }
                 val errMsg = e.message ?: "Napaka pri sinhronizaciji."
                 _status.value = buildSnapshot(
@@ -369,6 +461,9 @@ class CloudSyncManager(
                 }
                 if (res.serverHash.isNotBlank()) {
                     prefs.lastServerHash = res.serverHash
+                }
+                if (wipeServer) {
+                    cancelPushWork()
                 }
                 val msg = if (wipeServer) {
                     "Celotna baza (strežnik in lokalno) je bila izbrisana."

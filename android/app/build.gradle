@@ -22,8 +22,8 @@ android {
         applicationId = "si.skladisce.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 5
-        versionName = "2.1.2"
+        versionCode = 8
+        versionName = "2.1.5"
         resourceConfigurations += ['sl', 'en']
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

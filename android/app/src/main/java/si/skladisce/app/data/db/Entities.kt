@@ -74,7 +74,8 @@ data class WarehouseEntity(
     val name: String,
     val isStore: Boolean = false,
     val isDefault: Boolean = false,
-    val colorHex: String = "#38bdf8"
+    val colorHex: String = "#38bdf8",
+    val updatedAt: String = ""
 )
 
 @Entity(tableName = "mixed_boxes")
@@ -95,7 +96,8 @@ data class MixedBoxEntity(
     indices = [
         Index(value = ["sku"]),
         Index(value = ["status"]),
-        Index(value = ["warehouse"])
+        Index(value = ["warehouse"]),
+        Index(value = ["syncUid"])
     ]
 )
 data class ReplenishmentEntity(
@@ -111,7 +113,8 @@ data class ReplenishmentEntity(
     val status: String = "pending", // "pending" ali "completed"
     val transferredQty: Int = 0,
     val createdAt: String,
-    val completedAt: String? = null
+    val completedAt: String? = null,
+    val syncUid: String = ""
 )
 
 @Entity(tableName = "receiving_sessions")
@@ -142,4 +145,18 @@ data class ArticleBarcodeEntity(
     val boxNum: Int = 1,
     val label: String = "",
     val createdAt: String
+)
+
+@Entity(
+    tableName = "sync_tombstones",
+    primaryKeys = ["entityType", "entityId"],
+    indices = [
+        Index(value = ["deletedAt"])
+    ]
+)
+data class TombstoneEntity(
+    val entityType: String,
+    val entityId: String,
+    val deletedAt: String,
+    val deletedBy: String = ""
 )
